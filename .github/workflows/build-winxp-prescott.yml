@@ -65,7 +65,21 @@ jobs:
           VERIFY_XP: '1'
         run: |
           chmod +x tools/build-winxp-prescott.sh tools/verify-winxp-pe.py
-          ./tools/build-winxp-prescott.sh
+          set +e
+          ./tools/build-winxp-prescott.sh 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            ERR_TAIL="$(python3 -c '
+import sys
+lines = open("build.log", errors="replace").read().splitlines()[-35:]
+msg = "\n".join(lines)
+msg = msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+print(msg, end="")
+')"
+            echo "::error title=Cross-compile failed (exit ${rc})::${ERR_TAIL}"
+            exit "$rc"
+          fi
 
       - name: Package build artifacts
         env:
