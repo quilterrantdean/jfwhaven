@@ -108,7 +108,7 @@ if [ "${RELEASE}" != "0" ]; then
 else
     OPT_FLAGS="-Og -g"
 fi
-CPU_FLAGS="-march=prescott -mtune=prescott -mfpmath=sse -mstackrealign -fno-strict-aliasing -ffunction-sections -fdata-sections"
+CPU_FLAGS="-march=prescott -mtune=prescott -mfpmath=sse -mstackrealign -fno-strict-aliasing -fno-aggressive-loop-optimizations -ffunction-sections -fdata-sections"
 XP_CFLAGS="${OPT_FLAGS} ${CPU_FLAGS}"
 XP_CXXFLAGS="${OPT_FLAGS} ${CPU_FLAGS}"
 XP_LDFLAGS="-static-libgcc -static-libstdc++ -Wl,--gc-sections -Wl,--subsystem,windows:5.01 -Wl,--major-os-version,5,--minor-os-version,1,--major-subsystem-version,5,--minor-subsystem-version,1"
@@ -154,7 +154,7 @@ make -j"${JOBS}" "${MAKE_ARGS[@]}" whaven.exe build.exe
 
 if [ "${RELEASE}" != "0" ] && [ "${STRIP_BINARIES}" = "1" ]; then
     echo "=== Stripping release binaries ==="
-    "${STRIP}" --strip-unneeded whaven.exe build.exe
+    "${STRIP}" --strip-all whaven.exe build.exe
 fi
 
 ls -lh whaven.exe build.exe

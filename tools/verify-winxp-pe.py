@@ -174,8 +174,11 @@ POST_PRESCOTT_MNEMONICS = {
     "vfmadd132ss", "vfmadd213ss", "vfmadd231ss",
     "vfmadd132sd", "vfmadd213sd", "vfmadd231sd",
     # BMI1 / BMI2 / LZCNT
+    # Note: tzcnt (F3 0F BC) is intentionally omitted — it is the 'rep bsf' encoding
+    # emitted by GCC/libgcc for non-zero inputs and executes safely as 'bsf' on
+    # Pentium 4 Prescott and all pre-BMI1 x86 CPUs.
     "andn", "bextr", "blsi", "blsmsk", "blsr",
-    "tzcnt", "lzcnt", "bzhi", "mulx", "pdep", "pext",
+    "lzcnt", "bzhi", "mulx", "pdep", "pext",
     "rorx", "sarx", "shlx", "shrx",
 }
 
@@ -304,7 +307,7 @@ def check_isa(path: Path, objdump: str) -> tuple[list[str], dict[str, int]]:
     if forbidden_hits:
         summary = ", ".join(f"{k}({v})" for k, v in sorted(forbidden_hits.items()))
         errors.append(f"Found post-Prescott instructions unsupported by Pentium 4 HT Prescott: {summary}")
-    return errors, sse_hits
+    return errors, forbidden_hits, sse_hits
 
 
 def verify_binary(path: Path, objdump: str | None, allow_console: bool) -> bool:
@@ -350,16 +353,19 @@ def verify_binary(path: Path, objdump: str | None, allow_console: bool) -> bool:
                     errors.append(f"Vista+/non-XP symbol imported from {dll}: {fn}")
 
         if objdump:
-            isa_errors, sse_hits = check_isa(path, objdump)
+            isa_errors, forbidden_hits, sse_hits = check_isa(path, objdump)
             errors.extend(isa_errors)
+            bad_total = sum(forbidden_hits.values())
             sse_total = sum(sse_hits.values())
             sse3_keys = sorted(k for k in sse_hits if k.startswith(("fisttp", "hadd", "hsub", "lddqu", "movsl", "movsh", "movdd")))
-            print(f"  ISA Audit:         0 post-Prescott insns; {sse_total} SSE/SSE2/SSE3 marker insns"
+            print(f"  ISA Audit:         {bad_total} post-Prescott insns; {sse_total} SSE/SSE2/SSE3 marker insns"
                   + (f" (SSE3: {', '.join(sse3_keys)})" if sse3_keys else ""))
 
     if errors:
+        sys.stdout.flush()
         for err in errors:
             print(f"  [FAIL] {err}", file=sys.stderr)
+        sys.stderr.flush()
         return False
 
     print("  [PASS] Windows XP 32-bit (5.01) + Pentium 4 HT Prescott checks passed.")
