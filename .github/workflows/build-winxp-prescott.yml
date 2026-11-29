@@ -70,13 +70,7 @@ jobs:
           rc=${PIPESTATUS[0]}
           set -e
           if [ "$rc" -ne 0 ]; then
-            ERR_TAIL="$(python3 -c '
-import sys
-lines = open("build.log", errors="replace").read().splitlines()[-35:]
-msg = "\n".join(lines)
-msg = msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-print(msg, end="")
-')"
+            ERR_TAIL="$(python3 -c 'lines=open("build.log",errors="replace").read().splitlines()[-35:]; print("\n".join(lines).replace("%","%25").replace("\r","%0D").replace("\n","%0A"),end="")')"
             echo "::error title=Cross-compile failed (exit ${rc})::${ERR_TAIL}"
             exit "$rc"
           fi
