@@ -1,0 +1,110 @@
+name: Build Windows XP x86 (Pentium 4 HT Prescott)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Build optimized release (1) or debug build (0)'
+        required: false
+        default: '1'
+        type: choice
+        options:
+          - '1'
+          - '0'
+
+permissions:
+  contents: read
+
+jobs:
+  build-winxp-prescott:
+    name: Windows XP x86 Prescott (${{ matrix.variant }})
+    # Pinned to ubuntu-24.04 to ensure MinGW-w64 i686 links against MSVCRT (not UCRT)
+    # with the win32 thread model (no libwinpthread-1.dll dependency).
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: polymost-gl2
+            use_polymost: '1'
+            use_opengl: '1'
+            description: 'Polymost OpenGL 2.0/2.1 + 8-bit classic software fallback'
+          - variant: classic-sw
+            use_polymost: '0'
+            use_opengl: '0'
+            description: 'Classic 8-bit software renderer only'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # Submodules are initialized by tools/build-winxp-prescott.sh with
+          # automatic fallback to upstream jonof/* URLs when built from a fork.
+          submodules: false
+          fetch-depth: 0
+
+      - name: Install MinGW-w64 i686 (win32/MSVCRT) cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-i686-win32 \
+            g++-mingw-w64-i686-win32 \
+            binutils-mingw-w64-i686 \
+            g++ \
+            make \
+            python3
+
+      - name: Cross-compile for Windows XP 32-bit (Pentium 4 HT Prescott)
+        env:
+          USE_POLYMOST: ${{ matrix.use_polymost }}
+          USE_OPENGL: ${{ matrix.use_opengl }}
+          RELEASE: ${{ inputs.release || '1' }}
+          STRIP_BINARIES: '1'
+          VERIFY_XP: '1'
+        run: |
+          chmod +x tools/build-winxp-prescott.sh tools/verify-winxp-pe.py
+          ./tools/build-winxp-prescott.sh
+
+      - name: Package build artifacts
+        env:
+          VARIANT: ${{ matrix.variant }}
+          VARIANT_DESC: ${{ matrix.description }}
+          USE_POLYMOST: ${{ matrix.use_polymost }}
+          USE_OPENGL: ${{ matrix.use_opengl }}
+          RELEASE: ${{ inputs.release || '1' }}
+        run: |
+          mkdir -p dist
+          cp whaven.exe build.exe README.md dist/
+          if [ -f releasenotes.html ]; then
+            cp releasenotes.html dist/
+          fi
+
+          {
+            echo "JFWitchaven - Windows XP 32-bit (Pentium 4 HT Prescott) Build"
+            echo "============================================================="
+            echo "Variant:        ${VARIANT} (${VARIANT_DESC})"
+            echo "Git Commit:     $(git rev-parse --short HEAD) (${GITHUB_REF_NAME:-local})"
+            echo "Build Date UTC: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            echo "Target OS:      Windows XP 32-bit SP3 (NT 5.1, PE32 Subsystem 5.01, MSVCRT)"
+            echo "Target CPU:     Intel Pentium 4 HT Prescott (-march=prescott -mtune=prescott -mfpmath=sse -mstackrealign)"
+            echo "Build Options:  USE_POLYMOST=${USE_POLYMOST} USE_OPENGL=${USE_OPENGL} USE_ASM=0 RELEASE=${RELEASE}"
+            echo "Compiler:       $(i686-w64-mingw32-gcc-win32 --version | head -n 1)"
+            echo "Audio Backend:  DirectSound / WinMM (XAudio2 disabled via -DNO_XAUDIO2)"
+            echo "Gamepad Input:  Dynamic XInput (xinput1_4 / xinput1_3 / xinput9_1_0 optional)"
+            echo ""
+            echo "PE32 & ISA Verification:"
+            python3 tools/verify-winxp-pe.py --objdump i686-w64-mingw32-objdump whaven.exe build.exe
+          } > dist/BUILD-INFO.txt
+
+          (cd dist && sha256sum whaven.exe build.exe > SHA256SUMS.txt)
+          cat dist/BUILD-INFO.txt
+
+      - name: Upload Windows XP x86 Prescott artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jfwhaven-winxp-x86-prescott-${{ matrix.variant }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30

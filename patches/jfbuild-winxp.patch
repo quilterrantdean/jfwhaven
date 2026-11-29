@@ -1,0 +1,343 @@
+diff --git a/Makefile b/Makefile
+index 01e8ea2..c66a7e8 100644
+--- a/Makefile
++++ b/Makefile
+@@ -37,6 +37,7 @@ NASMFLAGS=-s #-g
+ # Host platform compiler for build-time tools
+ HOSTCC?=$(CC)
+ HOSTCXX?=$(CXX)
++HOSTCXXFLAGS?=-O2
+ 
+ OURCFLAGS=-g -W -Wall -fno-strict-aliasing -std=c99
+ OURCXXFLAGS=-g -W -Wall -fno-exceptions -fno-rtti -std=c++98
+@@ -208,7 +209,7 @@ wad2map$(EXESUFFIX): $(TOOLS)/wad2map.$o $(ENGINELIB)
+ # These tools are only used at build time and should be compiled
+ # using the host toolchain rather than any cross-compiler.
+ bin2c$(EXESUFFIX): $(TOOLS)/bin2c.cc
+-	$(HOSTCXX) $(CXXFLAGS) -o $@ $^
++	$(HOSTCXX) $(HOSTCXXFLAGS) -o $@ $^
+ 
+ # DEPENDENCIES
+ include Makefile.deps
+diff --git a/Makefile.shared b/Makefile.shared
+index 118e8b0..26b1a45 100644
+--- a/Makefile.shared
++++ b/Makefile.shared
+@@ -69,7 +69,7 @@ endif
+ ifeq ($(PLATFORM),WINDOWS)
+ 	RENDERTYPE ?= WIN
+ 	EXESUFFIX=.exe
+-	BUILDLDFLAGS+= -lmingwex -lwinmm -lws2_32 -lcomctl32 -lcomdlg32 -luxtheme -lxinput9_1_0
++	BUILDLDFLAGS+= -lmingwex -lwinmm -lws2_32 -lcomctl32 -lcomdlg32 -luxtheme
+ else
+ 	RENDERTYPE=SDL
+ 	EXESUFFIX=
+diff --git a/src/compat.c b/src/compat.c
+index a196218..6d195a1 100644
+--- a/src/compat.c
++++ b/src/compat.c
+@@ -7,8 +7,12 @@
+ 
+ #ifdef _WIN32
+ #define WIN32_LEAN_AND_MEAN
++#ifndef _WIN32_IE
+ #define _WIN32_IE 0x0600
++#endif
++#ifndef _WIN32_WINNT
+ #define _WIN32_WINNT 0x0600
++#endif
+ #include <windows.h>
+ #include <shlobj.h>
+ #endif
+diff --git a/src/mmulti.c b/src/mmulti.c
+index 9e0e1bb..9bea44d 100644
+--- a/src/mmulti.c
++++ b/src/mmulti.c
+@@ -1,5 +1,7 @@
+ #ifdef _WIN32
++#ifndef _WIN32_WINNT
+ #define _WIN32_WINNT 0x0600
++#endif
+ #define WIN32_LEAN_AND_MEAN
+ #endif
+ 
+@@ -29,6 +31,13 @@
+ #endif
+ #define CMSG_DATA(c) WSA_CMSG_DATA(c)
+ 
++#ifndef WSAID_WSASENDMSG
++typedef INT (WSAAPI *LPFN_WSASENDMSG)(SOCKET s, LPWSAMSG lpMsg, DWORD dwFlags,
++	LPDWORD lpNumberOfBytesSent, LPWSAOVERLAPPED lpOverlapped,
++	LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine);
++#define WSAID_WSASENDMSG {0xa441e712,0x754f,0x43ca,{0x84,0xa7,0x0d,0xee,0x44,0xcf,0x60,0x6d}}
++#endif
++
+ LPFN_WSASENDMSG WSASendMsgPtr;
+ LPFN_WSARECVMSG WSARecvMsgPtr;
+ 
+@@ -176,14 +185,12 @@ int netinit (int portnum)
+ 		if (WSAIoctl(mysock, SIO_GET_EXTENSION_FUNCTION_POINTER,
+ 				&sendguid, sizeof(sendguid), &WSASendMsgPtr, sizeof(WSASendMsgPtr),
+ 				&len, NULL, NULL) == SOCKET_ERROR) {
+-			printf("mmulti error: could not get sendmsg entry point.\n");
+-			break;
++			WSASendMsgPtr = NULL;
+ 		}
+ 		if (WSAIoctl(mysock, SIO_GET_EXTENSION_FUNCTION_POINTER,
+ 				&recvguid, sizeof(recvguid), &WSARecvMsgPtr, sizeof(WSARecvMsgPtr),
+ 				&len, NULL, NULL) == SOCKET_ERROR) {
+-			printf("mmulti error: could not get recvmsg entry point.\n");
+-			break;
++			WSARecvMsgPtr = NULL;
+ 		}
+ #endif
+ 
+@@ -211,12 +218,7 @@ int netinit (int portnum)
+ 		if (domain == PF_INET && setsockopt(mysock, IPPROTO_IP, IP_RECVDSTADDR, &on, sizeof(on)) != 0)
+ #endif
+ 		{
+-			if (domain == PF_INET) {
+-				printf("mmulti error: could not enable IPV4 packet info on socket.\n");
+-				break;
+-			} else {
+-				printf("mmulti warning: could not enable IPV4 packet info on socket.\n");
+-			}
++			printf("mmulti warning: could not enable IPV4 packet info on socket.\n");
+ 		}
+ 
+ 		if (domain == PF_INET6) {
+@@ -383,7 +385,9 @@ int netsend (int other, void *dabuf, int bufsiz) //0:buffer full... can't send
+ #endif
+ 
+ #ifdef _WIN32
+-	if (WSASendMsgPtr(mysock, &msg, 0, &len, NULL, NULL) == SOCKET_ERROR)
++	if (WSASendMsgPtr ?
++		(WSASendMsgPtr(mysock, &msg, 0, &len, NULL, NULL) == SOCKET_ERROR) :
++		(sendto(mysock, (const char *)dabuf, bufsiz, 0, msg.name, msg.namelen) == SOCKET_ERROR))
+ #else
+ 	if ((len = (int)sendmsg(mysock, &msg, 0)) < 0)
+ #endif
+@@ -425,7 +429,15 @@ int netread (int *other, void *dabuf, int bufsiz) //0:no packets in buffer
+ 	msg.Control.len = sizeof(msg_control);
+ 	msg.dwFlags = 0;
+ 
+-	if (WSARecvMsgPtr(mysock, &msg, &len, NULL, NULL) == SOCKET_ERROR) return 0;
++	if (WSARecvMsgPtr) {
++		if (WSARecvMsgPtr(mysock, &msg, &len, NULL, NULL) == SOCKET_ERROR) return 0;
++	} else {
++		int fromlen = sizeof(snatchhost);
++		int r = recvfrom(mysock, (char *)dabuf, bufsiz, 0, (struct sockaddr *)&snatchhost, &fromlen);
++		if (r == SOCKET_ERROR) return 0;
++		len = (DWORD)r;
++		msg.Control.len = 0;
++	}
+ #else
+ 	struct iovec iovec;
+ 	struct msghdr msg;
+@@ -482,7 +494,17 @@ int netread (int *other, void *dabuf, int bufsiz) //0:no packets in buffer
+ 			snatchreplyfrom6 = ((struct in6_pktinfo *)CMSG_DATA(cmsg))->ipi6_addr;
+ #ifdef MMULTI_DEBUG_SENDRECV_WIRE
+ 			char addr[INET6_ADDRSTRLEN+1];
++#ifdef _WIN32
++			struct sockaddr_in6 tmp6;
++			memset(&tmp6, 0, sizeof(tmp6));
++			tmp6.sin6_family = AF_INET6;
++			tmp6.sin6_addr = snatchreplyfrom6;
++			if (getnameinfo((struct sockaddr *)&tmp6, sizeof(tmp6), addr, sizeof(addr), NULL, 0, NI_NUMERICHOST) != 0)
++				strcpy(addr, "?");
++			debugprintf("mmulti debug recv: received at %s\n", addr);
++#else
+ 			debugprintf("mmulti debug recv: received at %s\n", inet_ntop(AF_INET6, &snatchreplyfrom6, addr, sizeof(addr)));
++#endif
+ #endif
+ 		}
+ 	}
+@@ -542,12 +564,22 @@ static const char *presentaddress(struct sockaddr *a) {
+ 
+ 	if (a->sa_family == AF_INET) {
+ 		struct sockaddr_in *s = (struct sockaddr_in *)a;
++#ifdef _WIN32
++		if (getnameinfo(a, sizeof(struct sockaddr_in), addr, sizeof(addr), NULL, 0, NI_NUMERICHOST) != 0)
++			strcpy(addr, "?");
++#else
+ 		inet_ntop(AF_INET, &s->sin_addr, addr, sizeof(addr));
++#endif
+ 		port = ntohs(s->sin_port);
+ 	} else if (a->sa_family == AF_INET6) {
+ 		struct sockaddr_in6 *s = (struct sockaddr_in6 *)a;
+ 		strcpy(addr, "[");
++#ifdef _WIN32
++		if (getnameinfo(a, sizeof(struct sockaddr_in6), addr+1, sizeof(addr)-2, NULL, 0, NI_NUMERICHOST) != 0)
++			strcpy(addr+1, "?");
++#else
+ 		inet_ntop(AF_INET6, &s->sin6_addr, addr+1, sizeof(addr)-2);
++#endif
+ 		strcat(addr, "]");
+ 		port = ntohs(s->sin6_port);
+ 	} else {
+@@ -909,11 +941,15 @@ static int lookuphost(const char *name, struct sockaddr *host, int warnifmany)
+ 	if (port < 1025 || port > 65534) port = NETPORT;
+ 
+ 	memset(&hints, 0, sizeof(hints));
++#ifdef AI_ADDRCONFIG
+ 	hints.ai_flags = AI_ADDRCONFIG;
++#endif
+ 	hints.ai_family = domain;
++#ifdef AI_V4MAPPED
+ 	if (domain == PF_INET6) {
+ 		hints.ai_flags |= AI_V4MAPPED;
+ 	}
++#endif
+ 	hints.ai_socktype = SOCK_DGRAM;
+ 	hints.ai_protocol = IPPROTO_UDP;
+ 
+diff --git a/src/startwin_editor.c b/src/startwin_editor.c
+index d04e56c..c2f2903 100644
+--- a/src/startwin_editor.c
++++ b/src/startwin_editor.c
+@@ -3,8 +3,12 @@
+ #endif
+ 
+ #define WIN32_LEAN_AND_MEAN
++#ifndef _WIN32_WINNT
+ #define _WIN32_WINNT 0x0600
++#endif
++#ifndef _WIN32_IE
+ #define _WIN32_IE 0x0600
++#endif
+ 
+ #include "compat.h"
+ #include "winlayer.h"
+diff --git a/src/winlayer.c b/src/winlayer.c
+index 6a2a543..f93e7ab 100644
+--- a/src/winlayer.c
++++ b/src/winlayer.c
+@@ -10,8 +10,12 @@
+ 
+ #include "build.h"
+ 
++#ifndef WINVER
+ #define WINVER 0x0600
++#endif
++#ifndef _WIN32_WINNT
+ #define _WIN32_WINNT 0x0600
++#endif
+ 
+ #define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
+@@ -309,7 +313,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR lpCmdLine, int nC
+ 	hInstance = hInst;
+ 
+ 	if (CheckWinVersion() || hPrevInst) {
+-		MessageBox(0, "This application must be run under Windows Vista or newer.",
++		MessageBox(0, "This application must be run under Windows XP or newer.",
+ 			apptitle, MB_OK|MB_ICONSTOP);
+ 		return -1;
+ 	}
+@@ -587,8 +591,43 @@ int handleevents(void)
+ static char moustat = 0, mousegrab = 0;
+ static int joyblast=0;
+ 
++typedef DWORD (WINAPI *PFN_XInputGetCapabilities)(DWORD, DWORD, XINPUT_CAPABILITIES *);
++typedef DWORD (WINAPI *PFN_XInputGetState)(DWORD, XINPUT_STATE *);
++
++static HMODULE hXInputDLL = NULL;
++static PFN_XInputGetCapabilities pXInputGetCapabilities = NULL;
++static PFN_XInputGetState pXInputGetState = NULL;
+ static int xinputusernum = -1;
+ 
++static void initxinput(void)
++{
++	static const char * const dlls[] = {
++		"xinput1_4.dll",
++		"xinput1_3.dll",
++		"xinput9_1_0.dll",
++		NULL
++	};
++	int i;
++
++	if (hXInputDLL) return;
++
++	for (i = 0; dlls[i]; i++) {
++		hXInputDLL = LoadLibrary(dlls[i]);
++		if (!hXInputDLL) continue;
++
++		pXInputGetCapabilities = (PFN_XInputGetCapabilities)(void (*)(void))GetProcAddress(hXInputDLL, "XInputGetCapabilities");
++		pXInputGetState = (PFN_XInputGetState)(void (*)(void))GetProcAddress(hXInputDLL, "XInputGetState");
++		if (pXInputGetCapabilities && pXInputGetState) {
++			return;
++		}
++
++		FreeLibrary(hXInputDLL);
++		hXInputDLL = NULL;
++		pXInputGetCapabilities = NULL;
++		pXInputGetState = NULL;
++	}
++}
++
+ //
+ // initinput() -- init input system
+ //
+@@ -611,14 +650,17 @@ int initinput(void)
+ 
+ 		buildputs("Initialising game controllers\n");
+ 
+-		for (usernum = 0; usernum < XUSER_MAX_COUNT; usernum++) {
+-			result = XInputGetCapabilities(usernum, XINPUT_FLAG_GAMEPAD, &caps);
+-			if (result == ERROR_SUCCESS && xinputusernum < 0) {
+-				xinputusernum = (int)usernum;
+-				inputdevices |= 4;
++		initxinput();
++		if (pXInputGetCapabilities && pXInputGetState) {
++			for (usernum = 0; usernum < XUSER_MAX_COUNT; usernum++) {
++				result = pXInputGetCapabilities(usernum, XINPUT_FLAG_GAMEPAD, &caps);
++				if (result == ERROR_SUCCESS && xinputusernum < 0) {
++					xinputusernum = (int)usernum;
++					inputdevices |= 4;
+ 
+-				joynumbuttons = 15;
+-				joynumaxes = 6;
++					joynumbuttons = 15;
++					joynumaxes = 6;
++				}
+ 			}
+ 		}
+ 		if (xinputusernum >= 0) {
+@@ -641,6 +683,12 @@ void uninitinput(void)
+ 
+ 	xinputusernum = -1;
+ 	inputdevices &= ~4;
++	if (hXInputDLL) {
++		FreeLibrary(hXInputDLL);
++		hXInputDLL = NULL;
++		pXInputGetCapabilities = NULL;
++		pXInputGetState = NULL;
++	}
+ }
+ 
+ 
+@@ -782,10 +830,10 @@ static void updatejoystick(void)
+ {
+ 	XINPUT_STATE state;
+ 
+-	if (xinputusernum < 0) return;
++	if (xinputusernum < 0 || !pXInputGetState) return;
+ 
+ 	ZeroMemory(&state, sizeof(state));
+-	if (XInputGetState(xinputusernum, &state) != ERROR_SUCCESS) {
++	if (pXInputGetState(xinputusernum, &state) != ERROR_SUCCESS) {
+ 		buildputs("Joystick error, disabling.\n");
+ 		joyb = 0;
+ 		memset(joyaxis, 0, sizeof(joyaxis));
+@@ -2074,9 +2122,9 @@ static BOOL CheckWinVersion(void)
+ 	osv.dwOSVersionInfoSize = sizeof(OSVERSIONINFO);
+ 	if (!GetVersionEx(&osv)) return TRUE;
+ 
+-	// At least Windows Vista
++	// At least Windows XP (NT 5.1)
+ 	if (osv.dwPlatformId != VER_PLATFORM_WIN32_NT) return TRUE;
+-	if (osv.dwMajorVersion < 6) return TRUE;
++	if (osv.dwMajorVersion < 5 || (osv.dwMajorVersion == 5 && osv.dwMinorVersion < 1)) return TRUE;
+ 
+ 	return FALSE;
+ }
