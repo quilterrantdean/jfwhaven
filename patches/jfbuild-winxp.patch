@@ -49,6 +49,78 @@ index a196218..6d195a1 100644
  #include <windows.h>
  #include <shlobj.h>
  #endif
+diff --git a/src/glbuild_fs.glsl b/src/glbuild_fs.glsl
+index b935542..aa0acaa 100644
+--- a/src/glbuild_fs.glsl
++++ b/src/glbuild_fs.glsl
+@@ -2,19 +2,14 @@
+ #glbuild(2)   #version 110
+ #glbuild(3)   #version 140
+ 
+-#ifdef GL_ES
+-#  define o_fragcolour gl_FragColor
+-#elif __VERSION__ < 140
+-#  define lowp
+-#  define mediump
+-#  define o_fragcolour gl_FragColor
+-#else
+-#  define varying in
+-#  define texture2D texture
+-out vec4 o_fragcolour;
+-#endif
++#glbuild(ES2) precision mediump float;
++#glbuild(ES2) #define o_fragcolour gl_FragColor
++#glbuild(2)   #define o_fragcolour gl_FragColor
++#glbuild(3)   #define varying in
++#glbuild(3)   #define texture2D texture
++#glbuild(3)   out vec4 o_fragcolour;
+ 
+-varying mediump vec2 v_texcoord;
++varying vec2 v_texcoord;
+ 
+ uniform sampler2D u_palette;
+ uniform sampler2D u_frame;
+@@ -22,10 +17,9 @@ uniform float u_gamma;
+ 
+ void main(void)
+ {
+-  lowp float pixelvalue;
+-  lowp vec3 palettevalue;
++  float pixelvalue;
++  vec3 palettevalue;
+   pixelvalue = texture2D(u_frame, v_texcoord).r;
+   palettevalue = texture2D(u_palette, vec2(pixelvalue, 0.5)).rgb;
+-  o_fragcolour = vec4(palettevalue, 1.0);
+-  o_fragcolour.rgb = pow(o_fragcolour.rgb, vec3(1.0/u_gamma));
++  o_fragcolour = vec4(pow(palettevalue, vec3(1.0/u_gamma)), 1.0);
+ }
+diff --git a/src/glbuild_vs.glsl b/src/glbuild_vs.glsl
+index 24d0e1b..f49b6fd 100644
+--- a/src/glbuild_vs.glsl
++++ b/src/glbuild_vs.glsl
+@@ -2,17 +2,12 @@
+ #glbuild(2)   #version 110
+ #glbuild(3)   #version 140
+ 
+-#ifdef GL_ES
+-#elif __VERSION__ < 140
+-#  define mediump
+-#else
+-#  define attribute in
+-#  define varying out
+-#endif
++#glbuild(3)   #define attribute in
++#glbuild(3)   #define varying out
+ 
+-attribute mediump vec2 a_vertex;
+-attribute mediump vec2 a_texcoord;
+-varying mediump vec2 v_texcoord;
++attribute vec2 a_vertex;
++attribute vec2 a_texcoord;
++varying vec2 v_texcoord;
+ 
+ void main(void)
+ {
 diff --git a/src/mmulti.c b/src/mmulti.c
 index 9e0e1bb..9bea44d 100644
 --- a/src/mmulti.c
@@ -191,6 +263,174 @@ index 9e0e1bb..9bea44d 100644
  	hints.ai_socktype = SOCK_DGRAM;
  	hints.ai_protocol = IPPROTO_UDP;
  
+diff --git a/src/polymost_fs.glsl b/src/polymost_fs.glsl
+index 0a91e80..2efa783 100644
+--- a/src/polymost_fs.glsl
++++ b/src/polymost_fs.glsl
+@@ -2,17 +2,12 @@
+ #glbuild(2)   #version 110
+ #glbuild(3)   #version 140
+ 
+-#ifdef GL_ES
+-precision lowp float;
+-#  define o_fragcolour gl_FragColor
+-#elif __VERSION__ < 140
+-#  define mediump
+-#  define o_fragcolour gl_FragColor
+-#else
+-#  define varying in
+-#  define texture2D texture
+-out vec4 o_fragcolour;
+-#endif
++#glbuild(ES2) precision lowp float;
++#glbuild(ES2) #define o_fragcolour gl_FragColor
++#glbuild(2)   #define o_fragcolour gl_FragColor
++#glbuild(3)   #define varying in
++#glbuild(3)   #define texture2D texture
++#glbuild(3)   out vec4 o_fragcolour;
+ 
+ uniform sampler2D u_texture;
+ uniform sampler2D u_glowtexture;
+@@ -22,7 +17,7 @@ uniform vec4 u_fogcolour;
+ uniform float u_fogdensity;
+ uniform float u_gamma;
+ 
+-varying mediump vec2 v_texcoord;
++varying vec2 v_texcoord;
+ 
+ vec4 applyfog(vec4 inputcolour) {
+     const float LOG2_E = 1.442695;
+@@ -36,6 +31,7 @@ void main(void)
+ {
+     vec4 texcolour;
+     vec4 glowcolour;
++    vec4 outcolour;
+ 
+     texcolour = texture2D(u_texture, v_texcoord);
+     glowcolour = texture2D(u_glowtexture, v_texcoord);
+@@ -45,6 +41,6 @@ void main(void)
+     }
+ 
+     texcolour = applyfog(texcolour);
+-    o_fragcolour = mix(texcolour * u_colour, glowcolour, glowcolour.a);
+-    o_fragcolour.rgb = pow(o_fragcolour.rgb, vec3(1.0/u_gamma));
++    outcolour = mix(texcolour * u_colour, glowcolour, glowcolour.a);
++    o_fragcolour = vec4(pow(outcolour.rgb, vec3(1.0/u_gamma)), outcolour.a);
+ }
+diff --git a/src/polymost_vs.glsl b/src/polymost_vs.glsl
+index 6fe0dd8..1f82862 100644
+--- a/src/polymost_vs.glsl
++++ b/src/polymost_vs.glsl
+@@ -2,17 +2,12 @@
+ #glbuild(2)   #version 110
+ #glbuild(3)   #version 140
+ 
+-#ifdef GL_ES
+-#elif __VERSION__ < 140
+-#  define mediump
+-#else
+-#  define attribute in
+-#  define varying out
+-#endif
++#glbuild(3)   #define attribute in
++#glbuild(3)   #define varying out
+ 
+ attribute vec3 a_vertex;
+-attribute mediump vec2 a_texcoord;
+-varying mediump vec2 v_texcoord;
++attribute vec2 a_texcoord;
++varying vec2 v_texcoord;
+ 
+ uniform mat4 u_modelview;
+ uniform mat4 u_projection;
+diff --git a/src/polymostaux_fs.glsl b/src/polymostaux_fs.glsl
+index b5094ff..07a2339 100644
+--- a/src/polymostaux_fs.glsl
++++ b/src/polymostaux_fs.glsl
+@@ -2,18 +2,13 @@
+ #glbuild(2)   #version 110
+ #glbuild(3)   #version 140
+ 
+-#ifdef GL_ES
+-precision lowp float;
+-precision lowp int;
+-#  define o_fragcolour gl_FragColor
+-#elif __VERSION__ < 140
+-#  define mediump
+-#  define o_fragcolour gl_FragColor
+-#else
+-#  define varying in
+-#  define texture2D texture
+-out vec4 o_fragcolour;
+-#endif
++#glbuild(ES2) precision lowp float;
++#glbuild(ES2) precision lowp int;
++#glbuild(ES2) #define o_fragcolour gl_FragColor
++#glbuild(2)   #define o_fragcolour gl_FragColor
++#glbuild(3)   #define varying in
++#glbuild(3)   #define texture2D texture
++#glbuild(3)   out vec4 o_fragcolour;
+ 
+ uniform sampler2D u_texture;
+ uniform vec4 u_colour;
+@@ -21,23 +16,21 @@ uniform vec4 u_bgcolour;
+ uniform int u_mode;
+ uniform float u_gamma;
+ 
+-varying mediump vec2 v_texcoord;
++varying vec2 v_texcoord;
+ 
+ void main(void)
+ {
+     vec4 pixel;
++    vec4 outcolour = u_colour;
+ 
+     if (u_mode == 0) {
+         // Text.
+         pixel = texture2D(u_texture, v_texcoord);
+-        o_fragcolour = mix(u_bgcolour, u_colour, pixel.a);
++        outcolour = mix(u_bgcolour, u_colour, pixel.a);
+     } else if (u_mode == 1) {
+         // Tile screen.
+         pixel = texture2D(u_texture, v_texcoord);
+-        o_fragcolour = mix(u_bgcolour, pixel, pixel.a);
+-    } else if (u_mode == 2) {
+-        // Foreground colour.
+-        o_fragcolour = u_colour;
++        outcolour = mix(u_bgcolour, pixel, pixel.a);
+     }
+-    o_fragcolour.rgb = pow(o_fragcolour.rgb, vec3(1.0/u_gamma));
++    o_fragcolour = vec4(pow(outcolour.rgb, vec3(1.0/u_gamma)), outcolour.a);
+ }
+diff --git a/src/polymostaux_vs.glsl b/src/polymostaux_vs.glsl
+index bda52fa..fbdfcaa 100644
+--- a/src/polymostaux_vs.glsl
++++ b/src/polymostaux_vs.glsl
+@@ -2,20 +2,15 @@
+ #glbuild(2)   #version 110
+ #glbuild(3)   #version 140
+ 
+-#ifdef GL_ES
+-#elif __VERSION__ < 140
+-#  define mediump
+-#else
+-#  define attribute in
+-#  define varying out
+-#endif
++#glbuild(3)   #define attribute in
++#glbuild(3)   #define varying out
+ 
+ attribute vec3 a_vertex;
+-attribute mediump vec2 a_texcoord;
++attribute vec2 a_texcoord;
+ 
+ uniform mat4 u_projection;
+ 
+-varying mediump vec2 v_texcoord;
++varying vec2 v_texcoord;
+ 
+ void main(void)
+ {
 diff --git a/src/startwin_editor.c b/src/startwin_editor.c
 index d04e56c..c2f2903 100644
 --- a/src/startwin_editor.c
