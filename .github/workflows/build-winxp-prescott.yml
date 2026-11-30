@@ -47,14 +47,32 @@ jobs:
 
       - name: Install MinGW-w64 i686 (win32/MSVCRT) cross-compiler
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gcc-mingw-w64-i686-win32 \
-            g++-mingw-w64-i686-win32 \
-            binutils-mingw-w64-i686 \
-            g++ \
-            make \
-            python3
+          set +e
+          for attempt in 1 2 3; do
+            if [ "$attempt" -eq 2 ]; then
+              sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete 2>/dev/null || true
+              sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
+            fi
+            sudo apt-get update -o Acquire::Retries=3 2>&1 | tee apt.log
+            rc=${PIPESTATUS[0]}
+            if [ "$rc" -eq 0 ]; then
+              sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+                gcc-mingw-w64-i686-win32 \
+                g++-mingw-w64-i686-win32 \
+                binutils-mingw-w64-i686 \
+                g++ \
+                make \
+                python3 2>&1 | tee -a apt.log
+              rc=${PIPESTATUS[0]}
+              if [ "$rc" -eq 0 ]; then
+                exit 0
+              fi
+            fi
+            sleep 5
+          done
+          ERR_TAIL="$(python3 -c 'lines=open("apt.log",errors="replace").read().splitlines()[-30:]; print("\n".join(lines).replace("%","%25").replace("\r","%0D").replace("\n","%0A"),end="")')"
+          echo "::error title=APT install failed (exit ${rc})::${ERR_TAIL}"
+          exit "$rc"
 
       - name: Cross-compile for Windows XP 32-bit (Pentium 4 HT Prescott)
         env:
