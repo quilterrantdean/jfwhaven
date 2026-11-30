@@ -1402,7 +1402,7 @@ index d04e56c..c2f2903 100644
  #include "compat.h"
  #include "winlayer.h"
 diff --git a/src/winlayer.c b/src/winlayer.c
-index 6a2a543..6b5f1e1 100644
+index 6a2a543..8e7f2ee 100644
 --- a/src/winlayer.c
 +++ b/src/winlayer.c
 @@ -10,8 +10,12 @@
@@ -1418,7 +1418,54 @@ index 6a2a543..6b5f1e1 100644
  
  #define WIN32_LEAN_AND_MEAN
  #include <windows.h>
-@@ -309,7 +313,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR lpCmdLine, int nC
+@@ -60,6 +64,10 @@ static struct displayinfo {
+ 	RECT usablebounds;
+ 	CHAR device[CCHDEVICENAME];
+ 	char name[128];
++	int desktopw;
++	int desktoph;
++	int desktopbpp;
++	unsigned desktoprefresh;
+ } *displays;
+ int displaycnt;
+ 
+@@ -117,6 +125,10 @@ static void shutdownvideo(void);
+ // video
+ static int desktopxdim=0,desktopydim=0,desktopbpp=0,desktopmodeset=-1;
+ static int windowposx, windowposy;
++static DEVMODE fs_devmode;
++static int fs_mode_suspended = 0;
++static int changing_videomode = 0;
++static int fs_winx = 0, fs_winy = 0, fs_winw = 0, fs_winh = 0;
+ 
+ // input and events
+ static unsigned int mousewheel[2] = { 0,0 };
+@@ -260,21 +272,12 @@ void wm_allowbackgroundidle(int onf)
+ }
+ 
+ //
+-// wm_allowtaskswitching() -- captures/releases alt+tab hotkeys
++// wm_allowtaskswitching() -- never block Alt+Tab so fullscreen recovery always works
+ //
+ void wm_allowtaskswitching(int onf)
+ {
+-	if (onf == taskswitching) return;
+-
+-	if (onf) {
+-		UnregisterHotKey(0,0);
+-		UnregisterHotKey(0,1);
+-	} else {
+-		RegisterHotKey(0,0,MOD_ALT,VK_TAB);
+-		RegisterHotKey(0,1,MOD_ALT|MOD_SHIFT,VK_TAB);
+-	}
+-
+-	taskswitching = onf;
++	(void)onf;
++	taskswitching = 1;
+ }
+ 
+ //
+@@ -309,7 +312,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR lpCmdLine, int nC
  	hInstance = hInst;
  
  	if (CheckWinVersion() || hPrevInst) {
@@ -1427,7 +1474,7 @@ index 6a2a543..6b5f1e1 100644
  			apptitle, MB_OK|MB_ICONSTOP);
  		return -1;
  	}
-@@ -587,8 +591,43 @@ int handleevents(void)
+@@ -587,8 +590,43 @@ int handleevents(void)
  static char moustat = 0, mousegrab = 0;
  static int joyblast=0;
  
@@ -1471,7 +1518,7 @@ index 6a2a543..6b5f1e1 100644
  //
  // initinput() -- init input system
  //
-@@ -611,14 +650,17 @@ int initinput(void)
+@@ -611,14 +649,17 @@ int initinput(void)
  
  		buildputs("Initialising game controllers\n");
  
@@ -1496,7 +1543,7 @@ index 6a2a543..6b5f1e1 100644
  			}
  		}
  		if (xinputusernum >= 0) {
-@@ -641,6 +683,12 @@ void uninitinput(void)
+@@ -641,6 +682,12 @@ void uninitinput(void)
  
  	xinputusernum = -1;
  	inputdevices &= ~4;
@@ -1509,7 +1556,7 @@ index 6a2a543..6b5f1e1 100644
  }
  
  
-@@ -782,10 +830,10 @@ static void updatejoystick(void)
+@@ -782,10 +829,10 @@ static void updatejoystick(void)
  {
  	XINPUT_STATE state;
  
@@ -1522,7 +1569,19 @@ index 6a2a543..6b5f1e1 100644
  		buildputs("Joystick error, disabling.\n");
  		joyb = 0;
  		memset(joyaxis, 0, sizeof(joyaxis));
-@@ -1072,7 +1120,10 @@ int setvideomode(int xdim, int ydim, int bitspp, int fullsc)
+@@ -1046,8 +1093,11 @@ static void shutdownvideo(void)
+ 	UninitDIB();
+ 
+ 	if (desktopmodeset>=0) {
++		changing_videomode = 1;
+ 		ChangeDisplaySettingsEx(displays[desktopmodeset].device, NULL, NULL, 0, NULL);
+ 		desktopmodeset = -1;
++		fs_mode_suspended = 0;
++		changing_videomode = 0;
+ 	}
+ }
+ 
+@@ -1072,7 +1122,10 @@ int setvideomode(int xdim, int ydim, int bitspp, int fullsc)
  	else if (modenum != VIDEOMODE_RELAXED) refresh = validmode[modenum].refresh;
  	else if (fullsc&255) return -1; // Must be a perfect match for fullscreen.
  
@@ -1534,7 +1593,7 @@ index 6a2a543..6b5f1e1 100644
  
  	if (baselayer_videomodewillchange) baselayer_videomodewillchange();
  	shutdownvideo();
-@@ -1085,7 +1136,11 @@ int setvideomode(int xdim, int ydim, int bitspp, int fullsc)
+@@ -1085,7 +1138,11 @@ int setvideomode(int xdim, int ydim, int bitspp, int fullsc)
  	if (CreateAppWindow(xdim, ydim, bitspp, fullsc, refresh)) return -1;
  
  	if (!defgammaread && getgammaramp(defgamma) == 0) defgammaread = 1;
@@ -1546,7 +1605,109 @@ index 6a2a543..6b5f1e1 100644
  
  	videomodereset = 0;
  	if (baselayer_videomodedidchange) baselayer_videomodedidchange();
-@@ -1336,7 +1391,12 @@ int setsysgamma(float shadergamma, float sysgamma)
+@@ -1094,17 +1151,63 @@ int setvideomode(int xdim, int ydim, int bitspp, int fullsc)
+ 	return 0;
+ }
+ 
++static unsigned find_safe_dib_refresh(int display, int width, int height, int targetbpp)
++{
++	DEVMODE dm;
++	int m;
++	unsigned maxsafe = getmaxrefreshfreq();
++	unsigned pref = displays[display].desktoprefresh;
++	unsigned best = 0;
++
++	if (pref < 50 || pref > 240) pref = 60;
++	if (maxsafe == 0) maxsafe = pref;
++	if (width < 640 || height < 480) return 0;
++	if (displays[display].desktopw > 0 && width > displays[display].desktopw) return 0;
++	if (displays[display].desktoph > 0 && height > displays[display].desktoph) return 0;
++
++	ZeroMemory(&dm, sizeof(DEVMODE));
++	dm.dmSize = sizeof(DEVMODE);
++	for (m = 0; EnumDisplaySettings(displays[display].device, m, &dm); m++) {
++		if ((int)dm.dmPelsWidth != width || (int)dm.dmPelsHeight != height) continue;
++		if ((int)dm.dmBitsPerPel != targetbpp) continue;
++		if (dm.dmDisplayFlags & DM_INTERLACED) continue;
++		if (dm.dmDisplayFrequency < 50 || dm.dmDisplayFrequency > maxsafe) continue;
++		if (dm.dmDisplayFrequency == pref) return pref;
++		if (dm.dmDisplayFrequency > best) best = dm.dmDisplayFrequency;
++	}
++	return best;
++}
++
+ #if USE_POLYMOST && USE_OPENGL
+ static void enumdisplaymodes(CHAR *device, int display)
+ {
+ 	DEVMODE dm;
+ 	int m;
++	unsigned maxsafe = getmaxrefreshfreq();
++	int nativew = displays[display].desktopw;
++	int nativeh = displays[display].desktoph;
+ 
++	if (maxsafe == 0) {
++		maxsafe = displays[display].desktoprefresh;
++		if (maxsafe < 50 || maxsafe > 240) maxsafe = 60;
++	}
++
++	ZeroMemory(&dm, sizeof(DEVMODE));
+ 	dm.dmSize = sizeof(DEVMODE);
+ 	for (m=0; EnumDisplaySettings(device, m, &dm); m++) {
+ 		if (dm.dmBitsPerPel <= 8) continue;
+-		addvalidmode(dm.dmPelsWidth, dm.dmPelsHeight, dm.dmBitsPerPel,
+-			1, display, dm.dmDisplayFrequency, -1);
++		if (dm.dmPelsWidth < 640 || dm.dmPelsHeight < 480) continue;
++		if (nativew > 0 && (int)dm.dmPelsWidth > nativew) continue;
++		if (nativeh > 0 && (int)dm.dmPelsHeight > nativeh) continue;
++		if (dm.dmDisplayFlags & DM_INTERLACED) continue;
++		if (dm.dmDisplayFrequency <= 1) {
++			addvalidmode(dm.dmPelsWidth, dm.dmPelsHeight, dm.dmBitsPerPel,
++				1, display, 0, -1);
++		} else {
++			if (dm.dmDisplayFrequency < 50 || dm.dmDisplayFrequency > maxsafe) continue;
++			addvalidmode(dm.dmPelsWidth, dm.dmPelsHeight, dm.dmBitsPerPel,
++				1, display, dm.dmDisplayFrequency, -1);
++		}
+ 	}
+ }
+ #endif
+@@ -1142,6 +1245,26 @@ static BOOL edmcallback(HMONITOR hMonitor, HDC hDC, LPRECT lprcBounds, LPARAM lP
+ 	strncpy(displays[destidx].device, info.szDevice, sizeof(displays[0].device)-1);
+ 	strncpy(displays[destidx].name, info.szDevice, sizeof(displays[0].name)-1);
+ 
++	{
++		DEVMODE curdm;
++		ZeroMemory(&curdm, sizeof(DEVMODE));
++		curdm.dmSize = sizeof(DEVMODE);
++		if (EnumDisplaySettings(displays[destidx].device, ENUM_CURRENT_SETTINGS, &curdm)) {
++			displays[destidx].desktopw = (int)curdm.dmPelsWidth;
++			displays[destidx].desktoph = (int)curdm.dmPelsHeight;
++			displays[destidx].desktopbpp = (int)curdm.dmBitsPerPel;
++			displays[destidx].desktoprefresh = curdm.dmDisplayFrequency;
++		} else {
++			displays[destidx].desktopw = displays[destidx].bounds.right - displays[destidx].bounds.left;
++			displays[destidx].desktoph = displays[destidx].bounds.bottom - displays[destidx].bounds.top;
++			displays[destidx].desktopbpp = desktopbpp > 8 ? desktopbpp : 32;
++			displays[destidx].desktoprefresh = 60;
++		}
++		if (displays[destidx].desktoprefresh < 50 || displays[destidx].desktoprefresh > 240) {
++			displays[destidx].desktoprefresh = 60;
++		}
++	}
++
+ 	// Extended desktops have 1:1 device:monitor correlation,
+ 	// cloned desktops have 1:n device:monitor correlation.
+ 	DISPLAY_DEVICE ddev;
+@@ -1233,6 +1356,8 @@ const char *getdisplayname(int display)
+ //
+ void showframe(void)
+ {
++	if (!hWindow || IsIconic(hWindow) || fs_mode_suspended) return;
++
+ #if USE_OPENGL
+ 	if (!glunavailable) {
+ 		if (bpp == 8) {
+@@ -1336,7 +1461,12 @@ int setsysgamma(float shadergamma, float sysgamma)
  	if (!glunavailable && bpp == 8) glbuild_set_8bit_gamma(&gl8bit, shadergamma);
  #endif
  	if (sysgamma < 0.0) {
@@ -1560,7 +1721,7 @@ index 6a2a543..6b5f1e1 100644
  	} else {
  		WORD gt[3][256];
  		makegammaramp(gt, 1.0/sysgamma);
-@@ -1421,6 +1481,8 @@ static int SetupDIB(int width, int height)
+@@ -1421,6 +1551,8 @@ static int SetupDIB(int width, int height)
  		return TRUE;
  	}
  
@@ -1569,38 +1730,94 @@ index 6a2a543..6b5f1e1 100644
  	return FALSE;
  }
  
-@@ -1915,10 +1977,49 @@ static BOOL CreateAppWindow(int width, int height, int bitspp, int fs, unsigned
+@@ -1657,7 +1789,7 @@ static int SetupOpenGL(int width, int height, int bitspp)
+ 			WGL_DOUBLE_BUFFER_ARB,  GL_TRUE,
+ 			WGL_PIXEL_TYPE_ARB,     WGL_TYPE_RGBA_ARB,
+ 			WGL_COLOR_BITS_ARB,     bitspp,
+-			WGL_DEPTH_BITS_ARB,     24,
++			WGL_DEPTH_BITS_ARB,     (bitspp == 16) ? 16 : 24,
+ 			WGL_STENCIL_BITS_ARB,   0,
+ 			WGL_ACCELERATION_ARB,   WGL_FULL_ACCELERATION_ARB,
+ #if USE_POLYMOST && USE_OPENGL
+@@ -1685,7 +1817,7 @@ static int SetupOpenGL(int width, int height, int bitspp)
+ 			0,                             //Shift Bit Ignored
+ 			0,                             //No Accumulation Buffer
+ 			0,0,0,0,                       //Accumulation Bits Ignored
+-			24,                            //16/24/32 Z-Buffer depth
++			(BYTE)((bitspp == 16) ? 16 : 24), //16/24/32 Z-Buffer depth
+ 			0,                             //Stencil Buffer
+ 			0,                             //No Auxiliary Buffer
+ 			PFD_MAIN_PLANE,                //Main Drawing Layer
+@@ -1776,10 +1908,10 @@ static int SetupOpenGL(int width, int height, int bitspp)
+ 	return FALSE;
+ 
+ fail:
+-	if (bpp > 8) {
++	shutdownvideo();
++	if (bitspp > 8) {
+ 		ShowErrorBox(errmsg);
+ 	}
+-	shutdownvideo();
+ 
+ 	if (!wglfunc.wglMakeCurrent(NULL, NULL)) { }
+ 
+@@ -1898,12 +2030,16 @@ static BOOL CreateAppWindow(int width, int height, int bitspp, int fs, unsigned
+ 			dmScreenSettings.dmFields |= DM_DISPLAYFREQUENCY;
+ 		}
+ 
++		changing_videomode = 1;
+ 		if (ChangeDisplaySettingsEx(displays[display].device, &dmScreenSettings, NULL,
+ 				CDS_FULLSCREEN, NULL) != DISP_CHANGE_SUCCESSFUL) {
++			changing_videomode = 0;
+ 			ShowErrorBox("Video mode not supported");
+ 			return TRUE;
+ 		}
++		fs_devmode = dmScreenSettings;
+ 		desktopmodeset = display;
++		fs_mode_suspended = 0;
+ 
+ 		// Read back what was just set to get the position and dimensions.
+ 		ZeroMemory(&dmScreenSettings, sizeof(DEVMODE));
+@@ -1913,19 +2049,73 @@ static BOOL CreateAppWindow(int width, int height, int bitspp, int fs, unsigned
+ 		winy = dmScreenSettings.dmPosition.y;
+ 		desktopxdim = winw = vieww = dmScreenSettings.dmPelsWidth;
  		desktopydim = winh = viewh = dmScreenSettings.dmPelsHeight;
++		changing_videomode = 0;
  #endif
  	} else {
 -		winx = displays[display].bounds.left;
 -		winy = displays[display].bounds.top;
 -		winw = vieww = desktopxdim;
 -		winh = viewh = desktopydim;
-+		// For 8-bit software DIB fullscreen, switch the display to the requested
-+		// resolution when supported so showframe() uses fast 1:1 BitBlt instead of
-+		// slow CPU GDI StretchBlt across the full desktop resolution.
++		// For 8-bit software DIB fullscreen, only switch the display resolution when
++		// an exact progressive mode within safe desktop limits & refresh rate exists,
++		// so showframe() uses fast 1:1 BitBlt without risking an out-of-range signal.
 +		int dibfs = 1;
++		int targetbpp = (displays[display].desktopbpp > 8) ? displays[display].desktopbpp : ((desktopbpp > 8) ? desktopbpp : 32);
++		unsigned safefreq = 0;
 +#if USE_OPENGL
 +		if (!glunavailable) dibfs = 0;
 +#endif
 +		if (dibfs && (width != desktopxdim || height != desktopydim)) {
++			safefreq = find_safe_dib_refresh(display, width, height, targetbpp);
++		}
++		if (safefreq > 0) {
 +			DEVMODE dmScreenSettings;
 +
 +			ZeroMemory(&dmScreenSettings, sizeof(DEVMODE));
 +			dmScreenSettings.dmSize = sizeof(DEVMODE);
 +			dmScreenSettings.dmPelsWidth = width;
 +			dmScreenSettings.dmPelsHeight = height;
-+			dmScreenSettings.dmBitsPerPel = (desktopbpp > 8) ? desktopbpp : 32;
-+			dmScreenSettings.dmFields = DM_BITSPERPEL|DM_PELSWIDTH|DM_PELSHEIGHT;
-+			if (refresh > 0) {
-+				dmScreenSettings.dmDisplayFrequency = refresh;
-+				dmScreenSettings.dmFields |= DM_DISPLAYFREQUENCY;
-+			}
++			dmScreenSettings.dmBitsPerPel = targetbpp;
++			dmScreenSettings.dmDisplayFrequency = safefreq;
++			dmScreenSettings.dmFields = DM_BITSPERPEL|DM_PELSWIDTH|DM_PELSHEIGHT|DM_DISPLAYFREQUENCY;
 +
++			changing_videomode = 1;
 +			if (ChangeDisplaySettingsEx(displays[display].device, &dmScreenSettings, NULL,
 +					CDS_FULLSCREEN, NULL) == DISP_CHANGE_SUCCESSFUL) {
++				fs_devmode = dmScreenSettings;
 +				desktopmodeset = display;
++				fs_mode_suspended = 0;
 +				ZeroMemory(&dmScreenSettings, sizeof(DEVMODE));
 +				dmScreenSettings.dmSize = sizeof(DEVMODE);
 +				EnumDisplaySettings(displays[display].device, ENUM_CURRENT_SETTINGS, &dmScreenSettings);
@@ -1614,6 +1831,7 @@ index 6a2a543..6b5f1e1 100644
 +				winw = vieww = desktopxdim;
 +				winh = viewh = desktopydim;
 +			}
++			changing_videomode = 0;
 +		} else {
 +			winx = displays[display].bounds.left;
 +			winy = displays[display].bounds.top;
@@ -1621,9 +1839,37 @@ index 6a2a543..6b5f1e1 100644
 +			winh = viewh = desktopydim;
 +		}
  	}
- 	SetWindowPos(hWindow, HWND_TOP, winx, winy, winw, winh, 0);
+-	SetWindowPos(hWindow, HWND_TOP, winx, winy, winw, winh, 0);
++	if (fs) {
++		fs_winx = winx;
++		fs_winy = winy;
++		fs_winw = winw;
++		fs_winh = winh;
++	}
++	changing_videomode = 1;
++	SetWindowPos(hWindow, fs ? HWND_TOPMOST : HWND_TOP, winx, winy, winw, winh, 0);
  
-@@ -2074,9 +2175,9 @@ static BOOL CheckWinVersion(void)
+ 	UpdateAppWindowTitle();
+ 	ShowWindow(hWindow, SW_SHOWNORMAL);
+ 	SetForegroundWindow(hWindow);
+ 	SetFocus(hWindow);
++	changing_videomode = 0;
+ 
+ 	if (bitspp == 8) {
+ 		int i, j;
+@@ -1976,9 +2166,11 @@ static BOOL CreateAppWindow(int width, int height, int bitspp, int fs, unsigned
+ 		numpages = 1;
+ 	} else {
+ #if USE_OPENGL
++		changing_videomode = 1;
+ 		ShowWindow(hWindow, SW_SHOWNORMAL);
+ 		SetForegroundWindow(hWindow);
+ 		SetFocus(hWindow);
++		changing_videomode = 0;
+ 
+ 		if (SetupOpenGL(width, height, bitspp)) {
+ 			return TRUE;
+@@ -2074,9 +2266,9 @@ static BOOL CheckWinVersion(void)
  	osv.dwOSVersionInfoSize = sizeof(OSVERSIONINFO);
  	if (!GetVersionEx(&osv)) return TRUE;
  
@@ -1635,3 +1881,118 @@ index 6a2a543..6b5f1e1 100644
  
  	return FALSE;
  }
+@@ -2109,7 +2301,7 @@ static const int wxscantable[256] = {
+ /* 2y */ 0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+ /* 3y */ 0,    0,    0,    0,    0,    0xb5, 0,    0,    0xb8, 0,    0,    0,    0,    0xb8, 0,    0,
+ /* 4y */ 0,    0,    0,    0,    0,    0x45, 0,    0xc7, 0xc8, 0xc9, 0,    0xcb, 0,    0xcd, 0,    0xcf,
+-/* 5y */ 0xd0, 0xd1, 0xd2, 0xd3, 0,    0,    0,    0,    0,    0,    0,    0x5b, 0x5c, 0x5d, 0,    0,
++/* 5y */ 0xd0, 0xd1, 0xd2, 0xd3, 0,    0,    0,    0,    0,    0,    0,    0,    0,    0x5d, 0,    0,
+ /* 6y */ 0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+ /* 7y */ 0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+ /* 8y */ 0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+@@ -2136,19 +2328,54 @@ static LRESULT CALLBACK WndProcCallback(HWND hWnd, UINT uMsg, WPARAM wParam, LPA
+ 	switch (uMsg) {
+ 		case WM_SYSCOMMAND:
+ 			// don't let the monitor fall asleep or let the screensaver activate
+-			if (wParam == SC_SCREENSAVE || wParam == SC_MONITORPOWER) return 0;
++			if ((wParam & 0xFFF0) == SC_SCREENSAVE || (wParam & 0xFFF0) == SC_MONITORPOWER) return 0;
+ 
+ 			// Since DirectInput won't let me set an exclusive-foreground
+ 			// keyboard for some unknown reason I just have to tell Windows to
+ 			// rack off with its keyboard accelerators.
+-			if (wParam == SC_KEYMENU || wParam == SC_HOTKEY) return 0;
++			if ((wParam & 0xFFF0) == SC_KEYMENU || (wParam & 0xFFF0) == SC_HOTKEY) return 0;
+ 			break;
+ 
+ 		case WM_ACTIVATEAPP:
+-			appactive = wParam;
++			appactive = (wParam != 0);
+ 			if (backgroundidle)
+ 				SetPriorityClass( GetCurrentProcess(),
+ 					appactive ? NORMAL_PRIORITY_CLASS : IDLE_PRIORITY_CLASS );
++			if (!changing_videomode) {
++				if (!appactive) {
++					memset((void *)keystatus, 0, sizeof(keystatus));
++					constrainmouse(0);
++					if (defgammaread && cursysgamma >= 0.0) {
++						setgammaramp(defgamma);
++					}
++					if (hWindow && (fullscreen & 255)) {
++						changing_videomode = 1;
++						if (desktopmodeset >= 0 && !fs_mode_suspended) {
++							ChangeDisplaySettingsEx(displays[desktopmodeset].device, NULL, NULL, 0, NULL);
++							fs_mode_suspended = 1;
++						}
++						SetWindowPos(hWindow, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
++						ShowWindow(hWindow, SW_MINIMIZE);
++						changing_videomode = 0;
++					}
++				} else {
++					if (hWindow && (fullscreen & 255)) {
++						changing_videomode = 1;
++						if (desktopmodeset >= 0 && fs_mode_suspended) {
++							ChangeDisplaySettingsEx(displays[desktopmodeset].device, &fs_devmode, NULL, CDS_FULLSCREEN, NULL);
++							fs_mode_suspended = 0;
++						}
++						ShowWindow(hWindow, SW_RESTORE);
++						SetWindowPos(hWindow, HWND_TOPMOST, fs_winx, fs_winy, fs_winw, fs_winh, SWP_SHOWWINDOW);
++						changing_videomode = 0;
++					}
++					if (defgammaread && cursysgamma >= 0.0) {
++						WORD gt[3][256];
++						makegammaramp(gt, 1.0 / cursysgamma);
++						setgammaramp(gt);
++					}
++				}
++			}
+ 			break;
+ 
+ 		case WM_ACTIVATE:
+@@ -2179,6 +2406,13 @@ static LRESULT CALLBACK WndProcCallback(HWND hWnd, UINT uMsg, WPARAM wParam, LPA
+ 			return 0;
+ 
+ 		case WM_CLOSE:
++			if (desktopmodeset >= 0) {
++				changing_videomode = 1;
++				ChangeDisplaySettingsEx(displays[desktopmodeset].device, NULL, NULL, 0, NULL);
++				desktopmodeset = -1;
++				fs_mode_suspended = 0;
++				changing_videomode = 0;
++			}
+ 			quitevent = 1;
+ 			return 0;
+ 
+@@ -2191,6 +2425,33 @@ static LRESULT CALLBACK WndProcCallback(HWND hWnd, UINT uMsg, WPARAM wParam, LPA
+ 				int wscan = (lParam >> 16) & 0xff;
+ 				int scan = 0;
+ 
++				// Always let OS task-switching / exit shortcuts through.
++				if (wParam == VK_LWIN || wParam == VK_RWIN) {
++					break;
++				}
++				if (uMsg == WM_SYSKEYDOWN || uMsg == WM_SYSKEYUP) {
++					if (wParam == VK_F4) {
++						if (uMsg == WM_SYSKEYDOWN) {
++							if (desktopmodeset >= 0) {
++								changing_videomode = 1;
++								ChangeDisplaySettingsEx(displays[desktopmodeset].device, NULL, NULL, 0, NULL);
++								desktopmodeset = -1;
++								fs_mode_suspended = 0;
++								changing_videomode = 0;
++							}
++							if (defgammaread && cursysgamma >= 0.0) {
++								setgammaramp(defgamma);
++								cursysgamma = -1.f;
++							}
++							quitevent = 1;
++						}
++						break;
++					}
++					if (wParam == VK_TAB || wParam == VK_ESCAPE) {
++						break;
++					}
++				}
++
+ 				if (lParam & (1<<24)) {
+ 					scan = wxscantable[wscan];
+ 				} else {
