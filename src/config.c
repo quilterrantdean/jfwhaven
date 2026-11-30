@@ -66,7 +66,7 @@ static struct {
         ";   0 - lowest\n"
         ";   8 - highest\n"
     },
-    { "usegammabrightness", type_bool, &usegammabrightness,
+    { "usegammabrightness", type_int, &usegammabrightness,
         "; Brightness setting method\n"
         ";   0 - palette\n"
 #if USE_OPENGL
@@ -75,8 +75,26 @@ static struct {
         ";   2 - system gamma\n"
     },
 #if USE_POLYMOST && USE_OPENGL
+    { "gltexfiltermode", type_int, &gltexfiltermode,
+        "; OpenGL texture filtering mode\n"
+        ";   0 - GL_NEAREST (sharp pixel art, fastest)\n"
+        ";   1 - GL_LINEAR\n"
+        ";   2 - GL_NEAREST_MIPMAP_NEAREST\n"
+        ";   3 - GL_LINEAR_MIPMAP_NEAREST\n"
+        ";   4 - GL_NEAREST_MIPMAP_LINEAR\n"
+        ";   5 - GL_LINEAR_MIPMAP_LINEAR\n"
+    },
+    { "glanisotropy", type_int, &glanisotropy,
+        "; OpenGL anisotropic filtering (1 = off/fastest, 0 = GPU maximum)\n"
+    },
+    { "glusetexcompr", type_bool, &glusetexcompr,
+        "; OpenGL texture compression (0 = off, 1 = on)\n"
+    },
     { "glusetexcache", type_bool, &glusetexcache,
-        "; OpenGL mode options\n"
+        "; OpenGL compressed texture cache\n"
+    },
+    { "glswapinterval", type_int, &glswapinterval,
+        "; OpenGL vertical sync (0 = off, 1 = on, -1 = adaptive)\n"
     },
 #endif
     { "maxrefreshfreq", type_int, &tmpmaxrefreshfreq,
@@ -275,6 +293,15 @@ int loadsetup(const char *fn)
     if (tmprenderer >= 0) {
         setrendermode(tmprenderer);
     }
+#endif
+    usegammabrightness = min(2, max(0, usegammabrightness));
+#if !USE_OPENGL
+    if (usegammabrightness == 1) usegammabrightness = 0;
+#endif
+#if USE_POLYMOST && USE_OPENGL
+    gltexfiltermode = min(5, max(0, gltexfiltermode));
+    if (glanisotropy < 0) glanisotropy = 1;
+    glswapinterval = min(8, max(-1, glswapinterval));
 #endif
     setmaxrefreshfreq(tmpmaxrefreshfreq);
     if (tmpbrightness >= 0) {

@@ -32,6 +32,19 @@ index 118e8b0..26b1a45 100644
  else
  	RENDERTYPE=SDL
  	EXESUFFIX=
+diff --git a/src/baselayer.c b/src/baselayer.c
+index 9c298dc..572f9dc 100644
+--- a/src/baselayer.c
++++ b/src/baselayer.c
+@@ -13,7 +13,7 @@
+ #if USE_OPENGL
+ #include "glbuild.h"
+ struct glbuild_info glinfo;
+-int glswapinterval = 1;
++int glswapinterval = 0;
+ int glunavailable;
+ #endif //USE_OPENGL
+ 
 diff --git a/src/compat.c b/src/compat.c
 index a196218..6d195a1 100644
 --- a/src/compat.c
@@ -49,11 +62,153 @@ index a196218..6d195a1 100644
  #include <windows.h>
  #include <shlobj.h>
  #endif
+diff --git a/src/engine.c b/src/engine.c
+index d57f32a..c09f60c 100644
+--- a/src/engine.c
++++ b/src/engine.c
+@@ -65,7 +65,11 @@ int dommxoverlay = 1, beforedrawrooms = 1;
+ static int oxdimen = -1, oviewingrange = -1, oxyaspect = -1;
+ 
+ int curbrightness = 0;
++#if USE_OPENGL
+ int usegammabrightness = 1, ousegammabrightness = 1;	// Default to shader brightness.
++#else
++int usegammabrightness = 0, ousegammabrightness = 0;	// Default to palette brightness in classic software mode.
++#endif
+ float curgamma = 1.f;
+ 
+ 	//Textured Map variables
+@@ -10225,8 +10229,8 @@ static int setgamma(float gamma)
+ 			case 0:	// Palette.
+ 				ssgfailed = setsysgamma(1.f, -1.f);
+ 				break;
+-#if USE_OPENGL
+ 			case 1:	// Shader.
++#if USE_OPENGL
+ 				if (!glunavailable) {
+ 					ssgfailed = setsysgamma(gamma, -1.f);
+ 				} else {
+@@ -10236,6 +10240,12 @@ static int setgamma(float gamma)
+ 					continue;
+ 				}
+ 				break;
++#else
++				// Built without OpenGL: fall back to palette brightness instead of
++				// altering the Windows desktop gamma ramp via SetDeviceGammaRamp().
++				usegammabrightness = 0;
++				ssgfailed = setsysgamma(1.f, -1.f);
++				break;
+ #endif
+ 			default:	// System.
+ 				usegammabrightness = 2;
+diff --git a/src/glbuild.c b/src/glbuild.c
+index d601d11..04227c5 100644
+--- a/src/glbuild.c
++++ b/src/glbuild.c
+@@ -655,9 +655,13 @@ int glbuild_prepare_8bit_shader(glbuild8bit *state, int resx, int resy, int stri
+ #if (USE_OPENGL == USE_GLES2)
+ 	intfmt = GL_LUMINANCE;
+ 	extfmt = GL_LUMINANCE;
+-#else
++#elif (USE_OPENGL == USE_GL3)
+ 	intfmt = GL_RGB;
+ 	extfmt = GL_RED;
++#else
++	// 1-byte native luminance avoids CPU GL_RED->GL_RGB expansion and 3x AGP upload bandwidth on GL 2.0 GPUs.
++	intfmt = GL_LUMINANCE8;
++	extfmt = GL_LUMINANCE;
+ #endif
+ 
+ 	glfunc.glGenTextures(1, &state->frametex);
+@@ -700,7 +704,9 @@ int glbuild_prepare_8bit_shader(glbuild8bit *state, int resx, int resy, int stri
+ 	state->program = prog;
+ 	state->attrib_vertex = glfunc.glGetAttribLocation(prog, "a_vertex");
+ 	state->attrib_texcoord = glfunc.glGetAttribLocation(prog, "a_texcoord");
+-	state->unif_gamma = glfunc.glGetUniformLocation(prog, "u_gamma");
++	state->unif_gamma = -1;
++	state->gamma = 1.0f;
++	state->has_pal = 0;
+ 
+ #if (USE_OPENGL == USE_GL3)
+ 	glfunc.glGenVertexArrays(1, &state->vao);
+@@ -768,26 +774,66 @@ void glbuild_delete_8bit_shader(glbuild8bit *state)
+ 		glfunc.glDeleteBuffers(1, &state->buffer_elements);
+ 		state->buffer_elements = 0;
+ 	}
++	state->has_pal = 0;
++	state->gamma = 1.0f;
+ }
+ 
+-void glbuild_update_8bit_palette(glbuild8bit *state, const GLvoid *pal)
++static void glbuild_upload_8bit_palette(glbuild8bit *state)
+ {
++	unsigned char baked[256 * 4];
++	int i;
++
++	if (!state->paltex || !state->has_pal) return;
++
++	if (fabsf(state->gamma - 1.0f) <= 1e-4f) {
++		for (i = 0; i < 256; i++) {
++			baked[i * 4 + 0] = state->palraw[i * 4 + 0];
++			baked[i * 4 + 1] = state->palraw[i * 4 + 1];
++			baked[i * 4 + 2] = state->palraw[i * 4 + 2];
++			baked[i * 4 + 3] = 255;
++		}
++	} else {
++		float invg = 1.0f / state->gamma;
++		for (i = 0; i < 256; i++) {
++			int c;
++			for (c = 0; c < 3; c++) {
++				float v = (float)state->palraw[i * 4 + c] / 255.0f;
++				int out = (int)(powf(v, invg) * 255.0f + 0.5f);
++				if (out < 0) out = 0;
++				if (out > 255) out = 255;
++				baked[i * 4 + c] = (unsigned char)out;
++			}
++			baked[i * 4 + 3] = 255;
++		}
++	}
++
+ 	glfunc.glActiveTexture(GL_TEXTURE1);
+ 	glfunc.glBindTexture(GL_TEXTURE_2D, state->paltex);
+-	glfunc.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, pal);
++	glfunc.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, baked);
++}
++
++void glbuild_update_8bit_palette(glbuild8bit *state, const GLvoid *pal)
++{
++	memcpy(state->palraw, pal, sizeof(state->palraw));
++	state->has_pal = 1;
++	glbuild_upload_8bit_palette(state);
+ }
+ 
+ void glbuild_set_8bit_gamma(glbuild8bit *state, GLfloat gamma)
+ {
+-	glfunc.glUniform1f(state->unif_gamma, gamma);
++	if (gamma <= 0.0f) gamma = 1.0f;
++	if (fabsf(state->gamma - gamma) > 1e-4f) {
++		state->gamma = gamma;
++		glbuild_upload_8bit_palette(state);
++	}
+ }
+ 
+ void glbuild_update_8bit_frame(glbuild8bit *state, const GLvoid *frame, int stride, int resy)
+ {
+-#if (USE_OPENGL == USE_GLES2)
+-	GLenum extfmt = GL_LUMINANCE;
+-#else
++#if (USE_OPENGL == USE_GL3)
+ 	GLenum extfmt = GL_RED;
++#else
++	GLenum extfmt = GL_LUMINANCE;
+ #endif
+ 
+ 	glfunc.glActiveTexture(GL_TEXTURE0);
 diff --git a/src/glbuild_fs.glsl b/src/glbuild_fs.glsl
-index b935542..aa0acaa 100644
+index b935542..d323cb7 100644
 --- a/src/glbuild_fs.glsl
 +++ b/src/glbuild_fs.glsl
-@@ -2,19 +2,14 @@
+@@ -2,30 +2,20 @@
  #glbuild(2)   #version 110
  #glbuild(3)   #version 140
  
@@ -80,20 +235,37 @@ index b935542..aa0acaa 100644
  
  uniform sampler2D u_palette;
  uniform sampler2D u_frame;
-@@ -22,10 +17,9 @@ uniform float u_gamma;
+-uniform float u_gamma;
  
  void main(void)
  {
 -  lowp float pixelvalue;
 -  lowp vec3 palettevalue;
-+  float pixelvalue;
-+  vec3 palettevalue;
-   pixelvalue = texture2D(u_frame, v_texcoord).r;
-   palettevalue = texture2D(u_palette, vec2(pixelvalue, 0.5)).rgb;
+-  pixelvalue = texture2D(u_frame, v_texcoord).r;
+-  palettevalue = texture2D(u_palette, vec2(pixelvalue, 0.5)).rgb;
 -  o_fragcolour = vec4(palettevalue, 1.0);
 -  o_fragcolour.rgb = pow(o_fragcolour.rgb, vec3(1.0/u_gamma));
-+  o_fragcolour = vec4(pow(palettevalue, vec3(1.0/u_gamma)), 1.0);
++  float pixelvalue = texture2D(u_frame, v_texcoord).r;
++  o_fragcolour = vec4(texture2D(u_palette, vec2(pixelvalue, 0.5)).rgb, 1.0);
  }
+diff --git a/src/glbuild_priv.h b/src/glbuild_priv.h
+index e67b4e3..26734b5 100644
+--- a/src/glbuild_priv.h
++++ b/src/glbuild_priv.h
+@@ -183,9 +183,12 @@ typedef struct {
+     GLint attrib_texcoord;  // vec2
+     GLuint buffer_indexes;
+     GLuint buffer_elements;
+-    GLint unif_gamma;   // float
++    GLint unif_gamma;   // float (unused when gamma is baked into paltex)
+     int resx, resy, winx, winy;
+     float tx, ty;
++    unsigned char palraw[256 * 4];
++    GLfloat gamma;
++    int has_pal;
+ } glbuild8bit;
+ 
+ int glbuild_init(void);
 diff --git a/src/glbuild_vs.glsl b/src/glbuild_vs.glsl
 index 24d0e1b..f49b6fd 100644
 --- a/src/glbuild_vs.glsl
@@ -262,6 +434,787 @@ index 9e0e1bb..9bea44d 100644
 +#endif
  	hints.ai_socktype = SOCK_DGRAM;
  	hints.ai_protocol = IPPROTO_UDP;
+ 
+diff --git a/src/polymost.c b/src/polymost.c
+index 5fbeb33..9bddb9e 100644
+--- a/src/polymost.c
++++ b/src/polymost.c
+@@ -131,10 +131,10 @@ struct glfiltermodes glfiltermodes[numglfiltermodes] = {
+ 	{"GL_LINEAR_MIPMAP_LINEAR",GL_LINEAR_MIPMAP_LINEAR,GL_LINEAR}
+ };
+ 
+-int glanisotropy = 0;            // 0 = maximum supported by card
+-int glusetexcompr = 1;
++int glanisotropy = 1;            // 1 = no anisotropic filtering by default (fast on legacy 64-bit GPUs)
++int glusetexcompr = 0;           // 0 = crisp uncompressed pixel art, avoids CPU DXT compression hitching
+ int gltexcomprquality = 0;	// 0 = fast, 1 = slow and pretty, 2 = very slow and pretty
+-int gltexfiltermode = 5;   // GL_LINEAR_MIPMAP_LINEAR
++int gltexfiltermode = 0;   // GL_NEAREST (sharp original pixel art, lower bandwidth than trilinear)
+ int glusetexcache = 1;
+ int glmultisample = 0, glnvmultisamplehint = 0, glsampleshading = 0;
+ int gltexmaxsize = 0;      // 0 means autodetection on first run
+@@ -145,11 +145,19 @@ int glpolygonmode = 0;     // 0:GL_FILL,1:GL_LINE,2:GL_POINT,3:clear+GL_FILL
+ static GLuint texttexture = 0;
+ static GLuint nulltexture = 0;
+ 
+-#define SHADERDEV 1
+-static struct {
+-	GLuint vao;					// Vertex array object.
++#define POLYMOST_STREAM_VBO_BYTES (512 * 1024)
++
++enum {
++	PMVAR_ALPHA = 1,
++	PMVAR_FOG   = 2,
++	PMVAR_GLOW  = 4,
++	PMVAR_GAMMA = 8,
++	PMVAR_COUNT = 16
++};
++
++struct polymostshaderprog {
++	GLuint vao;					// Vertex array object (GL3).
+ 	GLuint program;             // GLSL program object.
+-	GLuint elementbuffer;
+ 	GLint attrib_vertex;		// Vertex (vec3)
+ 	GLint attrib_texcoord;		// Texture coordinate (vec2)
+ 	GLint uniform_modelview;	// Modelview matrix (mat4)
+@@ -159,15 +167,20 @@ static struct {
+ 	GLint uniform_alphacut;     // Alpha test cutoff (float)
+ 	GLint uniform_colour;		// Colour (vec4)
+ 	GLint uniform_fogcolour;    // Fog colour   (vec4)
+-	GLint uniform_fogdensity;   // Fog density  (float)
+-	GLint uniform_gamma;		// Gamma value (float)
+-} polymostglsl;
++	GLint uniform_fogfactor;    // Precomputed -fogdensity^2 * LOG2_E (float)
++	GLint uniform_invgamma;     // Precomputed 1.0 / gamma (float)
++};
+ 
+ static struct {
+-	GLuint vao;					// Vertex array object.
+-	GLuint program;
+ 	GLuint elementbuffer;
+-	GLuint indexbuffer;
++	GLsizeiptr streambuf_cap;
++	GLsizeiptr streambuf_off;
++	struct polymostshaderprog var[PMVAR_COUNT];
++} polymostglsl;
++
++struct polymostauxprog {
++	GLuint vao;					// Vertex array object (GL3).
++	GLuint program;
+ 	GLint attrib_vertex;		// Vertex (vec3)
+ 	GLint attrib_texcoord;		// Texture coordinate (vec2)
+ 	GLint uniform_projection;	// Projection matrix (mat4)
+@@ -175,10 +188,13 @@ static struct {
+ 	GLint uniform_colour;		// Colour (vec4)
+ 	GLint uniform_bgcolour;     // Background colour (vec4)
+ 	GLint uniform_mode;	        // Operation mode (int)
+-		// 0 = texture is mask, render vertex colour/bgcolour.
+-		// 1 = texture is image, blend with bgcolour.
+-		// 2 = draw solid colour.
+-	GLint uniform_gamma;		// Gamma value (float)
++	GLint uniform_invgamma;     // Precomputed 1.0 / gamma (float)
++};
++
++static struct {
++	GLuint elementbuffer;
++	GLuint indexbuffer;
++	struct polymostauxprog var[2];
+ } polymostauxglsl;
+ 
+ static GLuint elementindexbuffer = 0;
+@@ -459,27 +475,41 @@ void polymost_glreset (void)
+ 		elementindexbuffer = 0;
+ 	}
+ 
++	{
++		int v;
++		for (v = 0; v < PMVAR_COUNT; v++) {
+ #if (USE_OPENGL == USE_GL3)
+-	if (polymostglsl.vao) {
+-		glfunc.glDeleteVertexArrays(1, &polymostglsl.vao);
+-		polymostglsl.vao = 0;
+-	}
++			if (polymostglsl.var[v].vao) {
++				glfunc.glDeleteVertexArrays(1, &polymostglsl.var[v].vao);
++				polymostglsl.var[v].vao = 0;
++			}
+ #endif
++			if (polymostglsl.var[v].program) {
++				glfunc.glDeleteProgram(polymostglsl.var[v].program);
++				polymostglsl.var[v].program = 0;
++			}
++		}
++		for (v = 0; v < 2; v++) {
++#if (USE_OPENGL == USE_GL3)
++			if (polymostauxglsl.var[v].vao) {
++				glfunc.glDeleteVertexArrays(1, &polymostauxglsl.var[v].vao);
++				polymostauxglsl.var[v].vao = 0;
++			}
++#endif
++			if (polymostauxglsl.var[v].program) {
++				glfunc.glDeleteProgram(polymostauxglsl.var[v].program);
++				polymostauxglsl.var[v].program = 0;
++			}
++		}
++	}
++
+ 	if (polymostglsl.elementbuffer) {
+ 		glfunc.glDeleteBuffers(1, &polymostglsl.elementbuffer);
+ 		polymostglsl.elementbuffer = 0;
+ 	}
+-	if (polymostglsl.program) {
+-		glfunc.glDeleteProgram(polymostglsl.program);
+-		polymostglsl.program = 0;
+-	}
++	polymostglsl.streambuf_cap = 0;
++	polymostglsl.streambuf_off = 0;
+ 
+-#if (USE_OPENGL == USE_GL3)
+-	if (polymostauxglsl.vao) {
+-		glfunc.glDeleteVertexArrays(1, &polymostauxglsl.vao);
+-		polymostauxglsl.vao = 0;
+-	}
+-#endif
+ 	if (polymostauxglsl.indexbuffer) {
+ 		glfunc.glDeleteBuffers(1, &polymostauxglsl.indexbuffer);
+ 		polymostauxglsl.indexbuffer = 0;
+@@ -488,10 +518,6 @@ void polymost_glreset (void)
+ 		glfunc.glDeleteBuffers(1, &polymostauxglsl.elementbuffer);
+ 		polymostauxglsl.elementbuffer = 0;
+ 	}
+-	if (polymostauxglsl.program) {
+-		glfunc.glDeleteProgram(polymostauxglsl.program);
+-		polymostauxglsl.program = 0;
+-	}
+ 
+ 	if (texttexture) {
+ 		glfunc.glDeleteTextures(1, &texttexture);
+@@ -522,46 +548,6 @@ static GLint polymost_get_uniform(GLuint program, const GLchar *name)
+ 	return uniformloc;
+ }
+ 
+-static GLuint polymost_load_shader(GLuint shadertype, const char *defaultsrc, const char *filename)
+-{
+-	const GLchar *shadersrc = defaultsrc;
+-	GLuint shader = 0;
+-
+-#ifdef SHADERDEV
+-	GLchar *fileshadersrc = NULL;
+-	long shadersrclen = 0;
+-	BFILE *shaderfh = NULL;
+-
+-	shaderfh = fopen(filename, "rb");
+-	if (shaderfh) {
+-		fseek(shaderfh, 0, SEEK_END);
+-		shadersrclen = ftell(shaderfh);
+-		fseek(shaderfh, 0, SEEK_SET);
+-
+-		fileshadersrc = (GLchar *)malloc(shadersrclen + 1);
+-		shadersrclen = fread(fileshadersrc, 1, shadersrclen, shaderfh);
+-		fileshadersrc[shadersrclen] = 0;
+-
+-		fclose(shaderfh);
+-		shaderfh = NULL;
+-
+-		buildprintf("polymost_load_shader: loaded %s (%ld bytes)\n", filename, shadersrclen);
+-		shadersrc = fileshadersrc;
+-	}
+-#endif
+-
+-	shader = glbuild_compile_shader(shadertype, shadersrc);
+-
+-#ifdef SHADERDEV
+-	if (fileshadersrc) {
+-		free(fileshadersrc);
+-		fileshadersrc = NULL;
+-	}
+-#endif
+-
+-	return shader;
+-}
+-
+ static void checkindexbuffer(unsigned int size)
+ {
+ 	GLushort *indexes, i;
+@@ -579,55 +565,195 @@ static void checkindexbuffer(unsigned int size)
+ 
+ static void polymost_loadshaders(void)
+ {
+-	extern const char default_polymost_fs_glsl[];
+-	extern const char default_polymost_vs_glsl[];
++	static const char vs_nofog_src[] =
++		"#glbuild(ES2) #version 100\n"
++		"#glbuild(2)   #version 110\n"
++		"#glbuild(3)   #version 140\n"
++		"#glbuild(3)   #define attribute in\n"
++		"#glbuild(3)   #define varying out\n"
++		"attribute vec3 a_vertex;\n"
++		"attribute vec2 a_texcoord;\n"
++		"varying vec2 v_texcoord;\n"
++		"uniform mat4 u_modelview;\n"
++		"uniform mat4 u_projection;\n"
++		"void main(void)\n"
++		"{\n"
++		"    v_texcoord = a_texcoord;\n"
++		"    gl_Position = u_projection * u_modelview * vec4(a_vertex, 1.0);\n"
++		"}\n";
++
++	static const char vs_fog_src[] =
++		"#glbuild(ES2) #version 100\n"
++		"#glbuild(2)   #version 110\n"
++		"#glbuild(3)   #version 140\n"
++		"#glbuild(3)   #define attribute in\n"
++		"#glbuild(3)   #define varying out\n"
++		"attribute vec3 a_vertex;\n"
++		"attribute vec2 a_texcoord;\n"
++		"varying vec2 v_texcoord;\n"
++		"varying float v_fogdist;\n"
++		"uniform mat4 u_modelview;\n"
++		"uniform mat4 u_projection;\n"
++		"void main(void)\n"
++		"{\n"
++		"    vec4 clippos = u_projection * u_modelview * vec4(a_vertex, 1.0);\n"
++		"    v_texcoord = a_texcoord;\n"
++		"    v_fogdist = 0.5 * (clippos.z + clippos.w);\n"
++		"    gl_Position = clippos;\n"
++		"}\n";
++
++	static const char aux_vs_src[] =
++		"#glbuild(ES2) #version 100\n"
++		"#glbuild(2)   #version 110\n"
++		"#glbuild(3)   #version 140\n"
++		"#glbuild(3)   #define attribute in\n"
++		"#glbuild(3)   #define varying out\n"
++		"attribute vec3 a_vertex;\n"
++		"attribute vec2 a_texcoord;\n"
++		"uniform mat4 u_projection;\n"
++		"varying vec2 v_texcoord;\n"
++		"void main(void)\n"
++		"{\n"
++		"    v_texcoord = a_texcoord;\n"
++		"    gl_Position = u_projection * vec4(a_vertex, 1.0);\n"
++		"}\n";
++
++	GLuint vs_nofog, vs_fog, aux_vs;
++	char fsbuf[1536];
++	int v;
++
++	// Compile specialized Polymost shader variants so opaque walls keep hardware
++	// Early-Z (no discard), unused glow textures are not sampled, and default
++	// gamma skips per-pixel pow() on legacy OpenGL 2.0 GPUs (e.g. GeForce FX).
++	vs_nofog = glbuild_compile_shader(GL_VERTEX_SHADER, vs_nofog_src);
++	vs_fog   = glbuild_compile_shader(GL_VERTEX_SHADER, vs_fog_src);
++
++	for (v = 0; v < PMVAR_COUNT; v++) {
++		struct polymostshaderprog *prog = &polymostglsl.var[v];
++		GLuint shaders[2];
++		int pos = 0;
+ 
+-	extern const char default_polymostaux_fs_glsl[];
+-	extern const char default_polymostaux_vs_glsl[];
+-
+-	GLuint shader[2] = {0,0};
++#if (USE_OPENGL == USE_GL3)
++		if (prog->vao) {
++			glfunc.glDeleteVertexArrays(1, &prog->vao);
++			prog->vao = 0;
++		}
++#endif
++		if (prog->program) {
++			glfunc.glDeleteProgram(prog->program);
++			prog->program = 0;
++		}
+ 
+-	// General texture rendering shader.
+-	if (polymostglsl.program) {
+-		glfunc.glDeleteProgram(polymostglsl.program);
+-		polymostglsl.program = 0;
+-	}
++		pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++			"#glbuild(ES2) #version 100\n"
++			"#glbuild(2)   #version 110\n"
++			"#glbuild(3)   #version 140\n"
++			"#glbuild(ES2) precision lowp float;\n"
++			"#glbuild(ES2) #define o_fragcolour gl_FragColor\n"
++			"#glbuild(2)   #define o_fragcolour gl_FragColor\n"
++			"#glbuild(3)   #define varying in\n"
++			"#glbuild(3)   #define texture2D texture\n"
++			"#glbuild(3)   out vec4 o_fragcolour;\n"
++			"uniform sampler2D u_texture;\n"
++			"uniform vec4 u_colour;\n"
++			"varying vec2 v_texcoord;\n");
++		if (v & PMVAR_GLOW) {
++			pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++				"uniform sampler2D u_glowtexture;\n");
++		}
++		if (v & PMVAR_ALPHA) {
++			pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++				"uniform float u_alphacut;\n");
++		}
++		if (v & PMVAR_FOG) {
++			pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++				"uniform vec4 u_fogcolour;\n"
++				"uniform float u_fogfactor;\n"
++				"varying float v_fogdist;\n");
++		}
++		if (v & PMVAR_GAMMA) {
++			pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++				"uniform float u_invgamma;\n");
++		}
+ 
+-	shader[0] = polymost_load_shader(GL_VERTEX_SHADER, default_polymost_vs_glsl, "polymost_vs.glsl");
+-	shader[1] = polymost_load_shader(GL_FRAGMENT_SHADER, default_polymost_fs_glsl, "polymost_fs.glsl");
+-	if (shader[0] && shader[1]) {
+-		polymostglsl.program = glbuild_link_program(2, shader);
+-	}
+-	if (shader[0]) glfunc.glDeleteShader(shader[0]);
+-	if (shader[1]) glfunc.glDeleteShader(shader[1]);
++		pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++			"void main(void)\n"
++			"{\n"
++			"    vec4 col;\n");
++		if (v & PMVAR_GLOW) {
++			pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++				"    vec4 glow;\n");
++		}
++		pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++			"    col = texture2D(u_texture, v_texcoord);\n");
++		if (v & PMVAR_ALPHA) {
++			pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++				"    if (col.a < u_alphacut) { discard; }\n");
++		}
++		if (v & PMVAR_FOG) {
++			pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++				"    col = mix(u_fogcolour, col, clamp(exp2(v_fogdist * v_fogdist * u_fogfactor), 0.0, 1.0));\n");
++		}
++		pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++			"    col = col * u_colour;\n");
++		if (v & PMVAR_GLOW) {
++			pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++				"    glow = texture2D(u_glowtexture, v_texcoord);\n"
++				"    col = mix(col, glow, glow.a);\n");
++		}
++		if (v & PMVAR_GAMMA) {
++			pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++				"    o_fragcolour = vec4(pow(col.rgb, vec3(u_invgamma)), col.a);\n"
++				"}\n");
++		} else {
++			pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++				"    o_fragcolour = col;\n"
++				"}\n");
++		}
+ 
+-	if (polymostglsl.program) {
+-		polymostglsl.attrib_vertex       = polymost_get_attrib(polymostglsl.program, "a_vertex");
+-		polymostglsl.attrib_texcoord     = polymost_get_attrib(polymostglsl.program, "a_texcoord");
+-		polymostglsl.uniform_modelview   = polymost_get_uniform(polymostglsl.program, "u_modelview");
+-		polymostglsl.uniform_projection  = polymost_get_uniform(polymostglsl.program, "u_projection");
+-		polymostglsl.uniform_texture     = polymost_get_uniform(polymostglsl.program, "u_texture");
+-		polymostglsl.uniform_glowtexture = polymost_get_uniform(polymostglsl.program, "u_glowtexture");
+-		polymostglsl.uniform_alphacut    = polymost_get_uniform(polymostglsl.program, "u_alphacut");
+-		polymostglsl.uniform_colour      = polymost_get_uniform(polymostglsl.program, "u_colour");
+-		polymostglsl.uniform_fogcolour   = polymost_get_uniform(polymostglsl.program, "u_fogcolour");
+-		polymostglsl.uniform_fogdensity  = polymost_get_uniform(polymostglsl.program, "u_fogdensity");
+-		polymostglsl.uniform_gamma       = polymost_get_uniform(polymostglsl.program, "u_gamma");
++		shaders[0] = (v & PMVAR_FOG) ? vs_fog : vs_nofog;
++		shaders[1] = glbuild_compile_shader(GL_FRAGMENT_SHADER, fsbuf);
++		if (shaders[0] && shaders[1]) {
++			prog->program = glbuild_link_program(2, shaders);
++		}
++		if (shaders[1]) glfunc.glDeleteShader(shaders[1]);
++
++		if (prog->program) {
++			prog->attrib_vertex       = polymost_get_attrib(prog->program, "a_vertex");
++			prog->attrib_texcoord     = polymost_get_attrib(prog->program, "a_texcoord");
++			prog->uniform_modelview   = polymost_get_uniform(prog->program, "u_modelview");
++			prog->uniform_projection  = polymost_get_uniform(prog->program, "u_projection");
++			prog->uniform_texture     = polymost_get_uniform(prog->program, "u_texture");
++			prog->uniform_colour      = polymost_get_uniform(prog->program, "u_colour");
++			prog->uniform_glowtexture = (v & PMVAR_GLOW)  ? polymost_get_uniform(prog->program, "u_glowtexture") : -1;
++			prog->uniform_alphacut    = (v & PMVAR_ALPHA) ? polymost_get_uniform(prog->program, "u_alphacut")    : -1;
++			prog->uniform_fogcolour   = (v & PMVAR_FOG)   ? polymost_get_uniform(prog->program, "u_fogcolour")   : -1;
++			prog->uniform_fogfactor   = (v & PMVAR_FOG)   ? polymost_get_uniform(prog->program, "u_fogfactor")   : -1;
++			prog->uniform_invgamma    = (v & PMVAR_GAMMA) ? polymost_get_uniform(prog->program, "u_invgamma")    : -1;
+ 
+ #if (USE_OPENGL == USE_GL3)
+-		glfunc.glGenVertexArrays(1, &polymostglsl.vao);
+-        glfunc.glBindVertexArray(polymostglsl.vao);
+-        glfunc.glEnableVertexAttribArray(polymostglsl.attrib_vertex);
+-        glfunc.glEnableVertexAttribArray(polymostglsl.attrib_texcoord);
++			glfunc.glGenVertexArrays(1, &prog->vao);
++			glfunc.glBindVertexArray(prog->vao);
++			glfunc.glEnableVertexAttribArray(prog->attrib_vertex);
++			glfunc.glEnableVertexAttribArray(prog->attrib_texcoord);
+ #endif
+ 
+-		glfunc.glUseProgram(polymostglsl.program);
+-		glfunc.glUniform1i(polymostglsl.uniform_texture, 0);		//GL_TEXTURE0
+-		glfunc.glUniform1i(polymostglsl.uniform_glowtexture, 1);	//GL_TEXTURE1
++			glfunc.glUseProgram(prog->program);
++			glfunc.glUniform1i(prog->uniform_texture, 0);
++			if (prog->uniform_glowtexture >= 0) {
++				glfunc.glUniform1i(prog->uniform_glowtexture, 1);
++			}
++		}
++	}
+ 
+-		// Generate a buffer object for vertex/colour elements.
++	if (vs_nofog) glfunc.glDeleteShader(vs_nofog);
++	if (vs_fog)   glfunc.glDeleteShader(vs_fog);
++
++	if (!polymostglsl.elementbuffer) {
+ 		glfunc.glGenBuffers(1, &polymostglsl.elementbuffer);
+ 	}
++	polymostglsl.streambuf_cap = 0;
++	polymostglsl.streambuf_off = 0;
+ 
+ 	// A fully transparent texture for the case when a glow texture is not needed.
+ 	if (!nulltexture) {
+@@ -639,50 +765,108 @@ static void polymost_loadshaders(void)
+ 		glfunc.glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+ 	}
+ 
+-	// Engine auxiliary shader.
+-	if (polymostauxglsl.program) {
+-		glfunc.glDeleteProgram(polymostauxglsl.program);
+-		polymostauxglsl.program = 0;
+-	}
++	// Engine auxiliary shaders (0 = no gamma pow, 1 = gamma pow).
++	aux_vs = glbuild_compile_shader(GL_VERTEX_SHADER, aux_vs_src);
++	for (v = 0; v < 2; v++) {
++		struct polymostauxprog *aprog = &polymostauxglsl.var[v];
++		GLuint shaders[2];
++		int pos = 0;
+ 
+-	shader[0] = polymost_load_shader(GL_VERTEX_SHADER, default_polymostaux_vs_glsl, "polymostaux_vs.glsl");
+-	shader[1] = polymost_load_shader(GL_FRAGMENT_SHADER, default_polymostaux_fs_glsl, "polymostaux_fs.glsl");
+-	if (shader[0] && shader[1]) {
+-		polymostauxglsl.program = glbuild_link_program(2, shader);
+-	}
+-	if (shader[0]) glfunc.glDeleteShader(shader[0]);
+-	if (shader[1]) glfunc.glDeleteShader(shader[1]);
++#if (USE_OPENGL == USE_GL3)
++		if (aprog->vao) {
++			glfunc.glDeleteVertexArrays(1, &aprog->vao);
++			aprog->vao = 0;
++		}
++#endif
++		if (aprog->program) {
++			glfunc.glDeleteProgram(aprog->program);
++			aprog->program = 0;
++		}
++
++		pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++			"#glbuild(ES2) #version 100\n"
++			"#glbuild(2)   #version 110\n"
++			"#glbuild(3)   #version 140\n"
++			"#glbuild(ES2) precision lowp float;\n"
++			"#glbuild(ES2) precision lowp int;\n"
++			"#glbuild(ES2) #define o_fragcolour gl_FragColor\n"
++			"#glbuild(2)   #define o_fragcolour gl_FragColor\n"
++			"#glbuild(3)   #define varying in\n"
++			"#glbuild(3)   #define texture2D texture\n"
++			"#glbuild(3)   out vec4 o_fragcolour;\n"
++			"uniform sampler2D u_texture;\n"
++			"uniform vec4 u_colour;\n"
++			"uniform vec4 u_bgcolour;\n"
++			"uniform int u_mode;\n");
++		if (v) {
++			pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++				"uniform float u_invgamma;\n");
++		}
++		pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++			"varying vec2 v_texcoord;\n"
++			"void main(void)\n"
++			"{\n"
++			"    vec4 pixel;\n"
++			"    vec4 outcolour = u_colour;\n"
++			"    if (u_mode == 0) {\n"
++			"        pixel = texture2D(u_texture, v_texcoord);\n"
++			"        outcolour = mix(u_bgcolour, u_colour, pixel.a);\n"
++			"    } else if (u_mode == 1) {\n"
++			"        pixel = texture2D(u_texture, v_texcoord);\n"
++			"        outcolour = mix(u_bgcolour, pixel, pixel.a);\n"
++			"    }\n");
++		if (v) {
++			pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++				"    o_fragcolour = vec4(pow(outcolour.rgb, vec3(u_invgamma)), outcolour.a);\n"
++				"}\n");
++		} else {
++			pos += snprintf(fsbuf + pos, sizeof(fsbuf) - pos,
++				"    o_fragcolour = outcolour;\n"
++				"}\n");
++		}
+ 
+-	if (polymostauxglsl.program) {
+-		polymostauxglsl.attrib_vertex    = polymost_get_attrib(polymostauxglsl.program, "a_vertex");
+-		polymostauxglsl.attrib_texcoord  = polymost_get_attrib(polymostauxglsl.program, "a_texcoord");
+-		polymostauxglsl.uniform_projection = polymost_get_uniform(polymostauxglsl.program, "u_projection");
+-		polymostauxglsl.uniform_texture  = polymost_get_uniform(polymostauxglsl.program, "u_texture");
+-		polymostauxglsl.uniform_colour   = polymost_get_uniform(polymostauxglsl.program, "u_colour");
+-		polymostauxglsl.uniform_bgcolour = polymost_get_uniform(polymostauxglsl.program, "u_bgcolour");
+-		polymostauxglsl.uniform_mode     = polymost_get_uniform(polymostauxglsl.program, "u_mode");
+-		polymostauxglsl.uniform_gamma    = polymost_get_uniform(polymostauxglsl.program, "u_gamma");
++		shaders[0] = aux_vs;
++		shaders[1] = glbuild_compile_shader(GL_FRAGMENT_SHADER, fsbuf);
++		if (shaders[0] && shaders[1]) {
++			aprog->program = glbuild_link_program(2, shaders);
++		}
++		if (shaders[1]) glfunc.glDeleteShader(shaders[1]);
++
++		if (aprog->program) {
++			aprog->attrib_vertex      = polymost_get_attrib(aprog->program, "a_vertex");
++			aprog->attrib_texcoord    = polymost_get_attrib(aprog->program, "a_texcoord");
++			aprog->uniform_projection = polymost_get_uniform(aprog->program, "u_projection");
++			aprog->uniform_texture    = polymost_get_uniform(aprog->program, "u_texture");
++			aprog->uniform_colour     = polymost_get_uniform(aprog->program, "u_colour");
++			aprog->uniform_bgcolour   = polymost_get_uniform(aprog->program, "u_bgcolour");
++			aprog->uniform_mode       = polymost_get_uniform(aprog->program, "u_mode");
++			aprog->uniform_invgamma   = v ? polymost_get_uniform(aprog->program, "u_invgamma") : -1;
+ 
+ #if (USE_OPENGL == USE_GL3)
+-		glfunc.glGenVertexArrays(1, &polymostauxglsl.vao);
+-        glfunc.glBindVertexArray(polymostauxglsl.vao);
+-        glfunc.glEnableVertexAttribArray(polymostauxglsl.attrib_vertex);
+-        glfunc.glEnableVertexAttribArray(polymostauxglsl.attrib_texcoord);
++			glfunc.glGenVertexArrays(1, &aprog->vao);
++			glfunc.glBindVertexArray(aprog->vao);
++			glfunc.glEnableVertexAttribArray(aprog->attrib_vertex);
++			glfunc.glEnableVertexAttribArray(aprog->attrib_texcoord);
+ #endif
+ 
+-		glfunc.glUseProgram(polymostauxglsl.program);
+-		glfunc.glUniform1i(polymostauxglsl.uniform_texture, 0);	//GL_TEXTURE0
++			glfunc.glUseProgram(aprog->program);
++			glfunc.glUniform1i(aprog->uniform_texture, 0);
++		}
++	}
++	if (aux_vs) glfunc.glDeleteShader(aux_vs);
+ 
+-		// Generate a buffer object for vertex/colour elements and pre-allocate its memory.
++	if (!polymostauxglsl.elementbuffer) {
+ 		glfunc.glGenBuffers(1, &polymostauxglsl.elementbuffer);
+-
+-		// Generate a buffer object for ad-hoc indexes.
++	}
++	if (!polymostauxglsl.indexbuffer) {
+ 		glfunc.glGenBuffers(1, &polymostauxglsl.indexbuffer);
+ 	}
+ 
+ 	// Generate a buffer object for element indexes and populate it with an
+ 	// initial set of ascending indices, the way drawpoly() will generate points.
+-	glfunc.glGenBuffers(1, &elementindexbuffer);
++	if (!elementindexbuffer) {
++		glfunc.glGenBuffers(1, &elementindexbuffer);
++	}
+ 	checkindexbuffer(MINVBOINDEXES);
+ }
+ 
+@@ -784,25 +968,49 @@ void polymost_setview(void)
+ 
+ void polymost_drawpoly_glcall(GLenum mode, struct polymostdrawpolycall *draw)
+ {
++	int variant = 0;
++	float gamma = (usegammabrightness == 1) ? curgamma : 1.0f;
++	struct polymostshaderprog *prog;
++	GLsizeiptr baseoff = 0;
++
+ #ifdef DEBUGGINGAIDS
+ 	polymostcallcounts.drawpoly_glcall++;
+ #endif
+ 
+-	glfunc.glUseProgram(polymostglsl.program);
++	if (draw->alphacut > 0.0f) variant |= PMVAR_ALPHA;
++	if (draw->fogdensity > 0.0f) variant |= PMVAR_FOG;
++	if (draw->texture1 != 0 && draw->texture1 != nulltexture) variant |= PMVAR_GLOW;
++	if (fabsf(gamma - 1.0f) > 0.001f) variant |= PMVAR_GAMMA;
++
++	prog = &polymostglsl.var[variant];
++	if (!prog->program) return;
++
++	glfunc.glUseProgram(prog->program);
+ 
+ #if (USE_OPENGL == USE_GL3)
+-    glfunc.glBindVertexArray(polymostglsl.vao);
++	glfunc.glBindVertexArray(prog->vao);
+ #else
+-    glfunc.glEnableVertexAttribArray(polymostglsl.attrib_vertex);
+-    glfunc.glEnableVertexAttribArray(polymostglsl.attrib_texcoord);
++	glfunc.glEnableVertexAttribArray(prog->attrib_vertex);
++	glfunc.glEnableVertexAttribArray(prog->attrib_texcoord);
+ #endif
+ 
+ 	if (draw->elementbuffer > 0) {
+ 		glfunc.glBindBuffer(GL_ARRAY_BUFFER, draw->elementbuffer);
+ 	} else {
+-		// Drawing from the passed elementvbo items.
++		// Append into a persistent ring/stream VBO to avoid per-polygon glBufferData stalls.
++		GLsizeiptr bytes = (GLsizeiptr)draw->elementcount * (GLsizeiptr)sizeof(struct polymostvboitem);
+ 		glfunc.glBindBuffer(GL_ARRAY_BUFFER, polymostglsl.elementbuffer);
+-		glfunc.glBufferData(GL_ARRAY_BUFFER, draw->elementcount * sizeof(struct polymostvboitem), draw->elementvbo, GL_STREAM_DRAW);
++		if (bytes > polymostglsl.streambuf_cap) {
++			polymostglsl.streambuf_cap = (bytes > POLYMOST_STREAM_VBO_BYTES) ? bytes : POLYMOST_STREAM_VBO_BYTES;
++			glfunc.glBufferData(GL_ARRAY_BUFFER, polymostglsl.streambuf_cap, NULL, GL_STREAM_DRAW);
++			polymostglsl.streambuf_off = 0;
++		} else if (polymostglsl.streambuf_off + bytes > polymostglsl.streambuf_cap) {
++			glfunc.glBufferData(GL_ARRAY_BUFFER, polymostglsl.streambuf_cap, NULL, GL_STREAM_DRAW);
++			polymostglsl.streambuf_off = 0;
++		}
++		glfunc.glBufferSubData(GL_ARRAY_BUFFER, polymostglsl.streambuf_off, bytes, draw->elementvbo);
++		baseoff = polymostglsl.streambuf_off;
++		polymostglsl.streambuf_off += bytes;
+ 	}
+ 
+ 	if (draw->indexbuffer > 0) {
+@@ -812,60 +1020,75 @@ void polymost_drawpoly_glcall(GLenum mode, struct polymostdrawpolycall *draw)
+ 		checkindexbuffer(draw->indexcount);
+ 	}
+ 
+-	glfunc.glVertexAttribPointer(polymostglsl.attrib_vertex, 3, GL_FLOAT, GL_FALSE,
+-		sizeof(struct polymostvboitem), (const GLvoid *)offsetof(struct polymostvboitem, v));
+-	glfunc.glVertexAttribPointer(polymostglsl.attrib_texcoord, 2, GL_FLOAT, GL_FALSE,
+-		sizeof(struct polymostvboitem), (const GLvoid *)offsetof(struct polymostvboitem, t));
++	glfunc.glVertexAttribPointer(prog->attrib_vertex, 3, GL_FLOAT, GL_FALSE,
++		sizeof(struct polymostvboitem), (const GLvoid *)(intptr_t)(baseoff + (GLsizeiptr)offsetof(struct polymostvboitem, v)));
++	glfunc.glVertexAttribPointer(prog->attrib_texcoord, 2, GL_FLOAT, GL_FALSE,
++		sizeof(struct polymostvboitem), (const GLvoid *)(intptr_t)(baseoff + (GLsizeiptr)offsetof(struct polymostvboitem, t)));
+ 
+ 	glfunc.glActiveTexture(GL_TEXTURE0);
+ 	glfunc.glBindTexture(GL_TEXTURE_2D, draw->texture0);
+ 
+-	glfunc.glActiveTexture(GL_TEXTURE1);
+-	glfunc.glBindTexture(GL_TEXTURE_2D, draw->texture1 ? draw->texture1 : nulltexture);
++	if (variant & PMVAR_GLOW) {
++		glfunc.glActiveTexture(GL_TEXTURE1);
++		glfunc.glBindTexture(GL_TEXTURE_2D, draw->texture1);
++	}
+ 
+-	glfunc.glUniform1f(polymostglsl.uniform_alphacut, draw->alphacut);
++	if (variant & PMVAR_ALPHA) {
++		glfunc.glUniform1f(prog->uniform_alphacut, draw->alphacut);
++	}
+ 
+ 	glfunc.glUniform4f(
+-		polymostglsl.uniform_colour,
++		prog->uniform_colour,
+ 		draw->colour.r, draw->colour.g, draw->colour.b, draw->colour.a
+ 	);
+-	glfunc.glUniform4f(
+-		polymostglsl.uniform_fogcolour,
+-		draw->fogcolour.r, draw->fogcolour.g, draw->fogcolour.b, draw->fogcolour.a
+-	);
+-	glfunc.glUniform1f(
+-		polymostglsl.uniform_fogdensity,
+-		draw->fogdensity
+-	);
+ 
+-	glfunc.glUniformMatrix4fv(polymostglsl.uniform_modelview, 1, GL_FALSE, draw->modelview);
+-	glfunc.glUniformMatrix4fv(polymostglsl.uniform_projection, 1, GL_FALSE, draw->projection);
++	if (variant & PMVAR_FOG) {
++		glfunc.glUniform4f(
++			prog->uniform_fogcolour,
++			draw->fogcolour.r, draw->fogcolour.g, draw->fogcolour.b, draw->fogcolour.a
++		);
++		glfunc.glUniform1f(
++			prog->uniform_fogfactor,
++			-draw->fogdensity * draw->fogdensity * 1.442695f
++		);
++	}
++
++	glfunc.glUniformMatrix4fv(prog->uniform_modelview, 1, GL_FALSE, draw->modelview);
++	glfunc.glUniformMatrix4fv(prog->uniform_projection, 1, GL_FALSE, draw->projection);
+ 
+-	glfunc.glUniform1f(polymostglsl.uniform_gamma, usegammabrightness == 1 ? curgamma : 1.0);
++	if (variant & PMVAR_GAMMA) {
++		glfunc.glUniform1f(prog->uniform_invgamma, 1.0f / gamma);
++	}
+ 
+ 	glfunc.glDrawElements(mode, draw->indexcount, GL_UNSIGNED_SHORT, 0);
+ 
+ #if (USE_OPENGL == USE_GL3)
+-    glfunc.glBindVertexArray(0);
++	glfunc.glBindVertexArray(0);
+ #else
+-	glfunc.glDisableVertexAttribArray(polymostglsl.attrib_vertex);
+-	glfunc.glDisableVertexAttribArray(polymostglsl.attrib_texcoord);
++	glfunc.glDisableVertexAttribArray(prog->attrib_vertex);
++	glfunc.glDisableVertexAttribArray(prog->attrib_texcoord);
+ #endif
+ }
+ 
+ static void polymost_drawaux_glcall(GLenum mode, struct polymostdrawauxcall *draw)
+ {
++	float gamma = (usegammabrightness == 1) ? curgamma : 1.0f;
++	int usegamma = (fabsf(gamma - 1.0f) > 0.001f) ? 1 : 0;
++	struct polymostauxprog *aprog = &polymostauxglsl.var[usegamma];
++
+ #ifdef DEBUGGINGAIDS
+ 	polymostcallcounts.drawaux_glcall++;
+ #endif
+ 
+-	glfunc.glUseProgram(polymostauxglsl.program);
++	if (!aprog->program) return;
++
++	glfunc.glUseProgram(aprog->program);
+ 
+ #if (USE_OPENGL == USE_GL3)
+-    glfunc.glBindVertexArray(polymostauxglsl.vao);
++	glfunc.glBindVertexArray(aprog->vao);
+ #else
+-    glfunc.glEnableVertexAttribArray(polymostauxglsl.attrib_vertex);
+-	glfunc.glEnableVertexAttribArray(polymostauxglsl.attrib_texcoord);
++	glfunc.glEnableVertexAttribArray(aprog->attrib_vertex);
++	glfunc.glEnableVertexAttribArray(aprog->attrib_texcoord);
+ #endif
+ 
+ 	glfunc.glBindBuffer(GL_ARRAY_BUFFER, polymostauxglsl.elementbuffer);
+@@ -879,35 +1102,37 @@ static void polymost_drawaux_glcall(GLenum mode, struct polymostdrawauxcall *dra
+ 		checkindexbuffer(draw->indexcount);
+ 	}
+ 
+-	glfunc.glVertexAttribPointer(polymostauxglsl.attrib_vertex, 3, GL_FLOAT, GL_FALSE,
++	glfunc.glVertexAttribPointer(aprog->attrib_vertex, 3, GL_FLOAT, GL_FALSE,
+ 		sizeof(struct polymostvboitem), (const GLvoid *)offsetof(struct polymostvboitem, v));
+-	glfunc.glVertexAttribPointer(polymostauxglsl.attrib_texcoord, 2, GL_FLOAT, GL_FALSE,
++	glfunc.glVertexAttribPointer(aprog->attrib_texcoord, 2, GL_FLOAT, GL_FALSE,
+ 		sizeof(struct polymostvboitem), (const GLvoid *)offsetof(struct polymostvboitem, t));
+ 
+ 	glfunc.glActiveTexture(GL_TEXTURE0);
+ 	glfunc.glBindTexture(GL_TEXTURE_2D, draw->texture0);
+ 
+ 	glfunc.glUniform4f(
+-		polymostauxglsl.uniform_colour,
++		aprog->uniform_colour,
+ 		draw->colour.r, draw->colour.g, draw->colour.b, draw->colour.a
+ 	);
+ 	glfunc.glUniform4f(
+-		polymostauxglsl.uniform_bgcolour,
++		aprog->uniform_bgcolour,
+ 		draw->bgcolour.r, draw->bgcolour.g, draw->bgcolour.b, draw->bgcolour.a
+ 	);
+-	glfunc.glUniform1i(polymostauxglsl.uniform_mode, draw->mode);
++	glfunc.glUniform1i(aprog->uniform_mode, draw->mode);
+ 
+-	glfunc.glUniformMatrix4fv(polymostauxglsl.uniform_projection, 1, GL_FALSE, &gorthoprojmat[0][0]);
++	glfunc.glUniformMatrix4fv(aprog->uniform_projection, 1, GL_FALSE, &gorthoprojmat[0][0]);
+ 
+-	glfunc.glUniform1f(polymostauxglsl.uniform_gamma, usegammabrightness == 1 ? curgamma : 1.0);
++	if (usegamma) {
++		glfunc.glUniform1f(aprog->uniform_invgamma, 1.0f / gamma);
++	}
+ 
+ 	glfunc.glDrawElements(mode, draw->indexcount, GL_UNSIGNED_SHORT, 0);
+ 
+ #if (USE_OPENGL == USE_GL3)
+-    glfunc.glBindVertexArray(0);
++	glfunc.glBindVertexArray(0);
+ #else
+-	glfunc.glDisableVertexAttribArray(polymostauxglsl.attrib_vertex);
+-	glfunc.glDisableVertexAttribArray(polymostauxglsl.attrib_texcoord);
++	glfunc.glDisableVertexAttribArray(aprog->attrib_vertex);
++	glfunc.glDisableVertexAttribArray(aprog->attrib_texcoord);
+ #endif
+ }
  
 diff --git a/src/polymost_fs.glsl b/src/polymost_fs.glsl
 index 0a91e80..2efa783 100644
@@ -449,7 +1402,7 @@ index d04e56c..c2f2903 100644
  #include "compat.h"
  #include "winlayer.h"
 diff --git a/src/winlayer.c b/src/winlayer.c
-index 6a2a543..f93e7ab 100644
+index 6a2a543..6b5f1e1 100644
 --- a/src/winlayer.c
 +++ b/src/winlayer.c
 @@ -10,8 +10,12 @@
@@ -569,7 +1522,108 @@ index 6a2a543..f93e7ab 100644
  		buildputs("Joystick error, disabling.\n");
  		joyb = 0;
  		memset(joyaxis, 0, sizeof(joyaxis));
-@@ -2074,9 +2122,9 @@ static BOOL CheckWinVersion(void)
+@@ -1072,7 +1120,10 @@ int setvideomode(int xdim, int ydim, int bitspp, int fullsc)
+ 	else if (modenum != VIDEOMODE_RELAXED) refresh = validmode[modenum].refresh;
+ 	else if (fullsc&255) return -1; // Must be a perfect match for fullscreen.
+ 
+-	if (defgammaread) setgammaramp(defgamma);
++	if (defgammaread && cursysgamma >= 0.0) {
++		setgammaramp(defgamma);
++		cursysgamma = -1.f;
++	}
+ 
+ 	if (baselayer_videomodewillchange) baselayer_videomodewillchange();
+ 	shutdownvideo();
+@@ -1085,7 +1136,11 @@ int setvideomode(int xdim, int ydim, int bitspp, int fullsc)
+ 	if (CreateAppWindow(xdim, ydim, bitspp, fullsc, refresh)) return -1;
+ 
+ 	if (!defgammaread && getgammaramp(defgamma) == 0) defgammaread = 1;
++#if USE_OPENGL
+ 	if (!defgammaread && usegammabrightness > 0) usegammabrightness = 1;
++#else
++	if (!defgammaread && usegammabrightness > 0) usegammabrightness = 0;
++#endif
+ 
+ 	videomodereset = 0;
+ 	if (baselayer_videomodedidchange) baselayer_videomodedidchange();
+@@ -1336,7 +1391,12 @@ int setsysgamma(float shadergamma, float sysgamma)
+ 	if (!glunavailable && bpp == 8) glbuild_set_8bit_gamma(&gl8bit, shadergamma);
+ #endif
+ 	if (sysgamma < 0.0) {
+-		if (defgammaread) r = setgammaramp(defgamma);
++		if (defgammaread && cursysgamma >= 0.0) r = setgammaramp(defgamma);
++	} else if (!(fullscreen & 255)) {
++		// Never alter the global Windows desktop gamma ramp in windowed mode.
++		if (defgammaread && cursysgamma >= 0.0) setgammaramp(defgamma);
++		cursysgamma = -1.f;
++		return -1;
+ 	} else {
+ 		WORD gt[3][256];
+ 		makegammaramp(gt, 1.0/sysgamma);
+@@ -1421,6 +1481,8 @@ static int SetupDIB(int width, int height)
+ 		return TRUE;
+ 	}
+ 
++	SetStretchBltMode(hDCWindow, COLORONCOLOR);
++
+ 	return FALSE;
+ }
+ 
+@@ -1915,10 +1977,49 @@ static BOOL CreateAppWindow(int width, int height, int bitspp, int fs, unsigned
+ 		desktopydim = winh = viewh = dmScreenSettings.dmPelsHeight;
+ #endif
+ 	} else {
+-		winx = displays[display].bounds.left;
+-		winy = displays[display].bounds.top;
+-		winw = vieww = desktopxdim;
+-		winh = viewh = desktopydim;
++		// For 8-bit software DIB fullscreen, switch the display to the requested
++		// resolution when supported so showframe() uses fast 1:1 BitBlt instead of
++		// slow CPU GDI StretchBlt across the full desktop resolution.
++		int dibfs = 1;
++#if USE_OPENGL
++		if (!glunavailable) dibfs = 0;
++#endif
++		if (dibfs && (width != desktopxdim || height != desktopydim)) {
++			DEVMODE dmScreenSettings;
++
++			ZeroMemory(&dmScreenSettings, sizeof(DEVMODE));
++			dmScreenSettings.dmSize = sizeof(DEVMODE);
++			dmScreenSettings.dmPelsWidth = width;
++			dmScreenSettings.dmPelsHeight = height;
++			dmScreenSettings.dmBitsPerPel = (desktopbpp > 8) ? desktopbpp : 32;
++			dmScreenSettings.dmFields = DM_BITSPERPEL|DM_PELSWIDTH|DM_PELSHEIGHT;
++			if (refresh > 0) {
++				dmScreenSettings.dmDisplayFrequency = refresh;
++				dmScreenSettings.dmFields |= DM_DISPLAYFREQUENCY;
++			}
++
++			if (ChangeDisplaySettingsEx(displays[display].device, &dmScreenSettings, NULL,
++					CDS_FULLSCREEN, NULL) == DISP_CHANGE_SUCCESSFUL) {
++				desktopmodeset = display;
++				ZeroMemory(&dmScreenSettings, sizeof(DEVMODE));
++				dmScreenSettings.dmSize = sizeof(DEVMODE);
++				EnumDisplaySettings(displays[display].device, ENUM_CURRENT_SETTINGS, &dmScreenSettings);
++				winx = dmScreenSettings.dmPosition.x;
++				winy = dmScreenSettings.dmPosition.y;
++				desktopxdim = winw = vieww = dmScreenSettings.dmPelsWidth;
++				desktopydim = winh = viewh = dmScreenSettings.dmPelsHeight;
++			} else {
++				winx = displays[display].bounds.left;
++				winy = displays[display].bounds.top;
++				winw = vieww = desktopxdim;
++				winh = viewh = desktopydim;
++			}
++		} else {
++			winx = displays[display].bounds.left;
++			winy = displays[display].bounds.top;
++			winw = vieww = desktopxdim;
++			winh = viewh = desktopydim;
++		}
+ 	}
+ 	SetWindowPos(hWindow, HWND_TOP, winx, winy, winw, winh, 0);
+ 
+@@ -2074,9 +2175,9 @@ static BOOL CheckWinVersion(void)
  	osv.dwOSVersionInfoSize = sizeof(OSVERSIONINFO);
  	if (!GetVersionEx(&osv)) return TRUE;
  
